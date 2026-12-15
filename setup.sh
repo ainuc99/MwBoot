@@ -1,14 +1,20 @@
 #!/bin/sh
-# mwboot setup.sh：云固件 v1 契约 OS 端支持的一次性无人值守安装（DESIGN.md §6）。
-# 自动判断 initramfs 体系（mkinitcpio / initramfs-tools / dracut），安装对应脚本、
-# 按需安装依赖包（qemu-nbd / ntfs-3g）并重建 initramfs；全程无需用户干预。
+# mwboot setup.sh: unattended install of the OS-side Multiware v1 contract support (DESIGN.md §6).
+# Detects the initramfs system (mkinitcpio / initramfs-tools / dracut), installs the matching
+# scripts, installs missing dependencies (qemu-nbd / ntfs-3g) and rebuilds the initramfs.
+# No user interaction required. Comments below may be Chinese; prompts/errors stay English
+# (run-time terminals may lack Chinese support).
 #
-# 用法：
-#     ./setup.sh             # 按检测结果安装并重建 initramfs（需要 root）
-#     ./setup.sh --dry-run   # 只打印将执行的步骤，不落盘、不装包
+# Usage:
+#     ./setup.sh             # detect, install and rebuild the initramfs (requires root)
+#     ./setup.sh --dry-run   # print planned actions only (no changes, no root needed)
 #     ./setup.sh --help
-# 环境变量：
-#     MW_INITRAMFS_SYSTEM    # 强制指定体系：mkinitcpio | initramfs-tools | dracut（测试用）
+# Environment:
+#     MW_INITRAMFS_SYSTEM    # force the system: mkinitcpio | initramfs-tools | dracut (for testing)
+
+# ---- 中文工作注释（不参与 --help 输出）----
+# 体系判断用命令存在性优先，可被 MW_INITRAMFS_SYSTEM 覆盖；依赖包名随包管理器映射；
+# 安装幂等（modules 判重、HOOKS 自动注入、exitrd 固定路径），重建 initramfs 后机会性自检。
 
 set -u
 
@@ -19,29 +25,29 @@ for arg in "$@"; do
     case "$arg" in
         --dry-run|-n) DRYRUN=1 ;;
         --help|-h)
-            sed -n '2,16p' "$0"
+            sed -n '2,13p' "$0"
             exit 0
             ;;
         *)
-            echo "mwboot: 未知参数 $arg（仅支持 --dry-run/-n、--help/-h）" >&2
+            echo "mwboot: unknown option $arg (supported: --dry-run/-n, --help/-h)" >&2
             exit 1
             ;;
     esac
 done
 
 if [ "$DRYRUN" -ne 1 ] && [ "$(id -u)" -ne 0 ]; then
-    echo "mwboot: setup 需要 root 权限（安装 initramfs 钩子、软件包并重建 initramfs）" >&2
+    echo "mwboot: setup requires root (installs initramfs hooks/packages and rebuilds the initramfs)" >&2
     exit 1
 fi
 
-run() { # run <描述> <命令...>；dry-run 时只打印
+run() { # run <description> <command...>；dry-run 时只打印
     _desc=$1; shift
     if [ "$DRYRUN" -eq 1 ]; then
         echo "DRYRUN: $_desc => $*"
         return 0
     fi
     echo "mwboot: $_desc"
-    "$@" || { echo "mwboot: 失败：$*" >&2; exit 1; }
+    "$@" || { echo "mwboot: failed: $*" >&2; exit 1; }
 }
 
 SYSTEM="${MW_INITRAMFS_SYSTEM:-}"
@@ -55,12 +61,12 @@ if [ -z "$SYSTEM" ]; then
     elif command -v dracut >/dev/null 2>&1; then
         SYSTEM=dracut
     else
-        echo "mwboot: 无法识别 initramfs 体系（mkinitcpio / initramfs-tools / dracut 均未安装）" >&2
-        echo "mwboot: 请手动安装其一后用 MW_INITRAMFS_SYSTEM 指定重试" >&2
+        echo "mwboot: cannot detect the initramfs system (mkinitcpio / initramfs-tools / dracut not found)" >&2
+        echo "mwboot: install one of them manually, or retry with MW_INITRAMFS_SYSTEM set" >&2
         exit 1
     fi
 fi
-echo "mwboot: 检测到 initramfs 体系 = $SYSTEM"
+echo "mwboot: detected initramfs system: $SYSTEM"
 
 # ---- 包管理器与依赖包名映射（各体系宿主发行版）----
 PKG_MANAGER=""
@@ -80,39 +86,39 @@ PKG_NTFS3G="ntfs-3g"
 # ---- 依赖检查与安装（缺 qemu-nbd / ntfs-3g 才装，全程无交互）----
 if ! command -v qemu-nbd >/dev/null 2>&1; then
     if [ -n "$PKG_MANAGER" ]; then
-        run "安装 qemu-nbd 依赖包（$PKG_MANAGER: $PKG_QEMU）" \
+        run "installing qemu-nbd package ($PKG_MANAGER: $PKG_QEMU)" \
             "$PKG_MANAGER" $PKG_OPTS "$PKG_QEMU"
     else
-        echo "mwboot: 缺少 qemu-nbd 且无已知包管理器，请手动安装 qemu-utils/qemu-img/qemu-tools" >&2
+        echo "mwboot: qemu-nbd missing and no known package manager; install qemu-utils/qemu-img/qemu-tools manually" >&2
         exit 1
     fi
-    command -v qemu-nbd >/dev/null 2>&1 || { echo "mwboot: qemu-nbd 安装后仍不可用" >&2; exit 1; }
+    command -v qemu-nbd >/dev/null 2>&1 || { echo "mwboot: qemu-nbd still unavailable after installation" >&2; exit 1; }
 else
-    echo "mwboot: qemu-nbd 已存在（$(command -v qemu-nbd)）"
+    echo "mwboot: qemu-nbd already present ($(command -v qemu-nbd))"
 fi
 
 if ! command -v ntfs-3g >/dev/null 2>&1; then
     if [ -n "$PKG_MANAGER" ]; then
-        run "安装 ntfs-3g 依赖包（$PKG_MANAGER: $PKG_NTFS3G）" \
+        run "installing ntfs-3g package ($PKG_MANAGER: $PKG_NTFS3G)" \
             "$PKG_MANAGER" $PKG_OPTS "$PKG_NTFS3G"
     else
-        echo "mwboot: 缺少 ntfs-3g（内核无 ntfs3 时的 NTFS 回退路径），跳过安装" >&2
+        echo "mwboot: ntfs-3g missing (NTFS fallback without kernel ntfs3), skipping package install" >&2
     fi
 else
-    echo "mwboot: ntfs-3g 已存在（$(command -v ntfs-3g)）"
+    echo "mwboot: ntfs-3g already present ($(command -v ntfs-3g))"
 fi
 
 # ---- 按体系安装脚本（幂等：重复执行覆盖同内容）----
 case "$SYSTEM" in
 
 mkinitcpio)
-    run "安装 hooks/install 脚本到 /usr/lib/initcpio/{hooks,install}" \
+    run "installing hook script to /usr/lib/initcpio/hooks/mwboot" \
         cp "$SELF_DIR"/distros/mkinitcpio/initcpio/hooks/mwboot /usr/lib/initcpio/hooks/mwboot
-    run "安装 install 脚本并加执行位" \
+    run "installing install script with exec bit" \
         sh -c "cp \"$SELF_DIR\"/distros/mkinitcpio/initcpio/install/mwboot /usr/lib/initcpio/install/mwboot && chmod 0755 /usr/lib/initcpio/install/mwboot"
     # HOOKS 自动注入：mwvd 旧名归并；无 mwboot 时插到 shutdown 之前（保证 root 设备先挂接）
     if ! grep -q '\bmwboot\b' /etc/mkinitcpio.conf 2>/dev/null; then
-        run "在 /etc/mkinitcpio.conf 的 HOOKS 中注入 mwboot" sh -c "
+        run "injecting mwboot into HOOKS in /etc/mkinitcpio.conf" sh -c "
             awk '
             /^HOOKS=\\(/ {
                 gsub(/mwvd/, \"mwboot\")
@@ -124,61 +130,61 @@ mkinitcpio)
             { print }' /etc/mkinitcpio.conf > /etc/mkinitcpio.conf.mwboot \
             && mv /etc/mkinitcpio.conf.mwboot /etc/mkinitcpio.conf"
     else
-        echo "mwboot: HOOKS 已含 mwboot，跳过注入"
+        echo "mwboot: HOOKS already contains mwboot, skip injection"
     fi
-    run "重建 initramfs（mkinitcpio -P）" mkinitcpio -P
+    run "rebuilding the initramfs (mkinitcpio -P)" mkinitcpio -P
     if command -v lsinitcpio >/dev/null 2>&1; then
         IMG=$(ls -t /boot/initramfs-*.img 2>/dev/null | head -1)
         [ -n "$IMG" ] && lsinitcpio "$IMG" 2>/dev/null | grep -q 'qemu-nbd' \
-            && echo "mwboot: 验证通过：$IMG 内含 qemu-nbd" \
-            || echo "mwboot: 提示：未能自动核验 qemu-nbd 已入镜像（不影响安装）"
+            && echo "mwboot: verified: qemu-nbd found in $IMG" \
+            || echo "mwboot: note: could not verify qemu-nbd in the image (not fatal)"
     fi
     ;;
 
 initramfs-tools)
-    run "安装 hook 到 /etc/initramfs-tools/hooks/mwboot" \
+    run "installing hook to /etc/initramfs-tools/hooks/mwboot" \
         cp "$SELF_DIR"/distros/initramfs-tools/hooks/mwboot /etc/initramfs-tools/hooks/mwboot
-    run "安装 local-top/local-bottom 脚本" \
+    run "installing local-top/local-bottom scripts" \
         sh -c "cp \"$SELF_DIR\"/distros/initramfs-tools/scripts/local-top/mwboot /etc/initramfs-tools/scripts/local-top/mwboot && \
                cp \"$SELF_DIR\"/distros/initramfs-tools/scripts/local-bottom/mwboot /etc/initramfs-tools/scripts/local-bottom/mwboot && \
                chmod 0755 /etc/initramfs-tools/hooks/mwboot /etc/initramfs-tools/scripts/local-top/mwboot /etc/initramfs-tools/scripts/local-bottom/mwboot"
     # exitrd 关机重入入口：hook 固定从 /usr/share/mwboot/shutdown 读取并拷入镜像
-    run "安装 exitrd 关机脚本 /usr/share/mwboot/shutdown" \
+    run "installing exitrd shutdown script /usr/share/mwboot/shutdown" \
         sh -c "mkdir -p /usr/share/mwboot && cp \"$SELF_DIR\"/distros/initramfs-tools/shutdown /usr/share/mwboot/shutdown && chmod 0755 /usr/share/mwboot/shutdown"
     # modules 追加（幂等）
     if ! grep -q '^nbd max_part=16$' /etc/initramfs-tools/modules 2>/dev/null; then
-        run "追加 nbd 等模块到 /etc/initramfs-tools/modules" \
+        run "appending nbd and related modules to /etc/initramfs-tools/modules" \
             sh -c "cat \"$SELF_DIR\"/distros/initramfs-tools/modules >> /etc/initramfs-tools/modules"
     else
-        echo "mwboot: /etc/initramfs-tools/modules 已含 nbd 条目，跳过追加"
+        echo "mwboot: modules already contains nbd entry, skip append"
     fi
-    run "重建 initramfs（update-initramfs -u）" update-initramfs -u
+    run "rebuilding the initramfs (update-initramfs -u)" update-initramfs -u
     if command -v lsinitramfs >/dev/null 2>&1 && [ -e "/boot/initrd.img-$(uname -r)" ]; then
         lsinitramfs "/boot/initrd.img-$(uname -r)" 2>/dev/null | grep -q 'qemu-nbd' \
-            && echo "mwboot: 验证通过：initramfs 内含 qemu-nbd" \
-            || echo "mwboot: 提示：未能自动核验 qemu-nbd 已入镜像（不影响安装）"
+            && echo "mwboot: verified: qemu-nbd found in the initramfs" \
+            || echo "mwboot: note: could not verify qemu-nbd in the image (not fatal)"
     fi
     ;;
 
 dracut)
-    run "安装模块目录到 /usr/lib/dracut/modules.d/90mwboot" \
+    run "installing module to /usr/lib/dracut/modules.d/90mwboot" \
         sh -c "rm -rf /usr/lib/dracut/modules.d/90mwboot && cp -a \"$SELF_DIR\"/distros/dracut/90mwboot /usr/lib/dracut/modules.d/90mwboot"
-    run "安装 dracut 配置到 /etc/dracut.conf.d/mwboot.conf" \
+    run "installing dracut config to /etc/dracut.conf.d/mwboot.conf" \
         cp "$SELF_DIR"/distros/dracut/mwboot.conf /etc/dracut.conf.d/mwboot.conf
-    run "重建 initramfs（dracut -f）" dracut -f
+    run "rebuilding the initramfs (dracut -f)" dracut -f
     if dracut --list-modules 2>/dev/null | grep -q 'mwboot'; then
-        echo "mwboot: 验证通过：dracut 模块列表含 mwboot"
+        echo "mwboot: verified: dracut module list contains mwboot"
     else
-        echo "mwboot: 提示：未能自动核验 dracut 模块已启用（不影响安装）"
+        echo "mwboot: note: could not verify the dracut module is enabled (not fatal)"
     fi
     ;;
 
 *)
-    echo "mwboot: 未知体系 $SYSTEM（mkinitcpio | initramfs-tools | dracut）" >&2
+    echo "mwboot: unknown system $SYSTEM (mkinitcpio | initramfs-tools | dracut)" >&2
     exit 1
     ;;
 esac
 
-echo "mwboot: setup 完成（体系=$SYSTEM，DRYRUN=$DRYRUN）"
-echo "mwboot: 提示：经云固件 v1 条目（minbuild < 26010）启动即生效；校验命令见 DESIGN.md §7"
+echo "mwboot: setup done (system=$SYSTEM, DRYRUN=$DRYRUN)"
+echo "mwboot: note: effective when booted via a Multiware v1 entry (minbuild < 26010); verification commands in DESIGN.md §7"
 exit 0

@@ -4,6 +4,7 @@
 # 用法（任意 POSIX sh，dash/bash 均可）：
 #     Test/mwboot-smoke/run-smoke.sh
 # 依赖：dash（语法门禁 + sh -e 执行）、busybox（ash -n）、bash（构建期脚本语法）。
+# 提示与错误回显使用英文（运行终端可能不支持中文）；注释保留中文。
 
 set -u
 
@@ -21,14 +22,14 @@ SYNTAX_FAIL=0
 ok()  { echo "  ok   - $1"; PASS=$((PASS+1)); }
 bad() { echo "  FAIL - $1"; FAIL=$((FAIL+1)); }
 chk() {
-    # chk <用例名> <日志文件> <grep -F 模式>
-    if grep -qF -- "$3" "$2" 2>/dev/null; then ok "$1"; else bad "$1（日志缺：$3）"; fi
+    # chk <case name> <log file> <grep -F pattern>
+    if grep -qF -- "$3" "$2" 2>/dev/null; then ok "$1"; else bad "$1 (log missing: $3)"; fi
 }
 chk_not() {
-    if grep -qF -- "$3" "$2" 2>/dev/null; then bad "$1（不应出现：$3）"; else ok "$1（无：$3）"; fi
+    if grep -qF -- "$3" "$2" 2>/dev/null; then bad "$1 (must not appear: $3)"; else ok "$1 (absent: $3)"; fi
 }
 
-echo "== 1. 静态语法门禁 =="
+echo "== 1. Syntax gate =="
 for f in \
     distros/dracut/90mwboot/parse-mwboot.sh \
     distros/dracut/90mwboot/mwboot-pre-mount.sh \
@@ -43,13 +44,13 @@ for f in \
     if dash -n "$REPO_ROOT/$f" 2>"$WORK/syn.err"; then
         ok "dash -n $f"
     else
-        bad "dash -n $f：$(cat "$WORK/syn.err")"; SYNTAX_FAIL=1
+        bad "dash -n $f: $(cat "$WORK/syn.err")"; SYNTAX_FAIL=1
     fi
 done
 if busybox ash -n "$REPO_ROOT/distros/mkinitcpio/initcpio/hooks/mwboot" 2>"$WORK/syn.err"; then
     ok "busybox ash -n distros/mkinitcpio/initcpio/hooks/mwboot"
 else
-    bad "ash -n 失败：$(cat "$WORK/syn.err")"; SYNTAX_FAIL=1
+    bad "ash -n failed: $(cat "$WORK/syn.err")"; SYNTAX_FAIL=1
 fi
 for f in \
     distros/dracut/90mwboot/module-setup.sh \
@@ -59,11 +60,11 @@ for f in \
     if bash -n "$REPO_ROOT/$f" 2>"$WORK/syn.err"; then
         ok "bash -n $f"
     else
-        bad "bash -n $f：$(cat "$WORK/syn.err")"; SYNTAX_FAIL=1
+        bad "bash -n $f: $(cat "$WORK/syn.err")"; SYNTAX_FAIL=1
     fi
 done
 
-echo "== 2. 冒烟环境 =="
+echo "== 2. Smoke environment =="
 mkdir -p "$WORK/bin" "$WORK/efivars" "$WORK/efivars2" "$WORK/efivars-empty" \
          "$WORK/vds" "$WORK/newroot" "$WORK/logs" "$WORK/state"
 
@@ -151,7 +152,7 @@ printf '\007\000\000\000ver=1\npartguid=11111111-2222-3333-4444-555555555555 fst
 
 # ---- 执行器：统一环境注入 ----
 run_in() {
-    # run_in <fixture目录> <宿主fstype> <日志名> <命令...>
+    # run_in <fixture dir> <host fstype> <log name> <command...>
     _fix=$1; _fstype=$2; _log="$WORK/logs/$3"; shift 3
     env MW_EFIVARS_DIR="$_fix" \
         MW_VD_MNT="$WORK/vds" \
@@ -170,42 +171,42 @@ run_in() {
 
 # ---- host.mount 单元内容断言 ----
 assert_host_unit() {
-    # assert_host_unit <用例名> <单元文件路径>
+    # assert_host_unit <case name> <unit file path>
     _name=$1; _file=$2
     if [ -e "$_file" ] && [ "$(sed -n 's/^What=//p' "$_file" 2>/dev/null | head -1)" = "/dev/sda2" ] \
        && grep -qs '^Where=/host$' "$_file" \
        && grep -qs '^Conflicts=umount.target$' "$_file"; then
-        ok "$_name（$_file）"
+        ok "$_name ($_file)"
     else
-        bad "$_name（$_file 缺失或内容不符：$(cat "$_file" 2>/dev/null | tr '\n' ' ')）"
+        bad "$_name ($_file missing or content mismatch: $(cat "$_file" 2>/dev/null | tr '\n' ' '))"
     fi
 }
 
 # ---- 挂接阶段通用断言 ----
 attach_assert() {
-    # attach_assert <日志> <期望format> <期望镜像路径> <期望partguid小写>
+    # attach_assert <log> <expected format> <expected image path> <expected lowercase partguid>
     _log=$1; _fmt=$2; _path=$3; _guid=$4
-    chk "契约变量探测（efivarfs 挂载）" "$_log" "EFIVARS_MOUNT"
-    chk "4 字节属性头剥离后 partguid 小写命中 blkid" "$_log" "PARTUUID=$_guid"
-    chk "宿主设备探测（blkid TYPE）" "$_log" "BLKID[-s TYPE -o value /dev/sda2]"
-    chk "nbd 模块加载（max_part=16）" "$_log" "MODPROBE[nbd max_part=16]"
-    chk "qemu-nbd 挂接（--connect）" "$_log" "--connect=$WORK/nbd0"
-    chk "qemu-nbd 格式映射（--format=$_fmt）" "$_log" "--format=$_fmt"
-    chk "镜像路径（反斜杠转斜杠）" "$_log" "$_path"
-    chk "qemu-nbd 经 @ 别名路径调用（systemd 关机豁免，argv0 见 strace 实证）" "$_log" "@qemu-nbd]"
+    chk "contract variable probe (efivarfs mount)" "$_log" "EFIVARS_MOUNT"
+    chk "4-byte attribute header stripped, lowercase partguid hits blkid" "$_log" "PARTUUID=$_guid"
+    chk "host device probe (blkid TYPE)" "$_log" "BLKID[-s TYPE -o value /dev/sda2]"
+    chk "nbd module load (max_part=16)" "$_log" "MODPROBE[nbd max_part=16]"
+    chk "qemu-nbd attach (--connect)" "$_log" "--connect=$WORK/nbd0"
+    chk "qemu-nbd format mapping (--format=$_fmt)" "$_log" "--format=$_fmt"
+    chk "image path (backslashes converted)" "$_log" "$_path"
+    chk "qemu-nbd invoked via @ alias (systemd shutdown exemption; argv0 strace-proven)" "$_log" "@qemu-nbd]"
 }
 # NTFS 回退链断言
 ntfs_assert() {
     _log=$1
-    chk "ntfs3 内核挂载尝试" "$_log" "NTFS3_TRY"
-    chk "ntfs-3g 回退挂载" "$_log" "NTFS3G[-o rw,force /dev/sda2 $WORK/vds]"
-    chk "ntfs-3g 经 @ 别名路径调用（systemd 关机豁免）" "$_log" "@ntfs-3g]"
+    chk "ntfs3 kernel mount attempt" "$_log" "NTFS3_TRY"
+    chk "ntfs-3g fallback mount" "$_log" "NTFS3G[-o rw,force /dev/sda2 $WORK/vds]"
+    chk "ntfs-3g invoked via @ alias (systemd shutdown exemption)" "$_log" "@ntfs-3g]"
 }
 # 通用挂载链断言（exfat 等）
 generic_mount_assert() {
     _log=$1
-    chk "宿主分区直挂（generic mount）" "$_log" "MOUNT[-o rw /dev/sda2 $WORK/vds]"
-    chk_not "不触发 ntfs3 尝试链" "$_log" "NTFS3_TRY"
+    chk "host partition plain mount (generic mount)" "$_log" "MOUNT[-o rw /dev/sda2 $WORK/vds]"
+    chk_not "no ntfs3 attempt chain" "$_log" "NTFS3_TRY"
 }
 
 echo "== 3. dracut 90mwboot =="
@@ -215,7 +216,7 @@ attach_assert "$WORK/logs/dracut-ntfs-att.log" raw \
     "$WORK/vds/Ubuntu2204/Ubuntu-22.04.2-L3.vhdx" \
     "9be5a3cb-d2a6-4f54-bfeb-c1bd3d0497c6"
 ntfs_assert "$WORK/logs/dracut-ntfs-att.log"
-assert_host_unit "dracut 生成 host.mount 状态文件" "$WORK/state/mwboot-host.mount"
+assert_host_unit "dracut writes host.mount state file" "$WORK/state/mwboot-host.mount"
 
 run_in "$WORK/efivars2" exfat dracut-vhd-att.log \
     sh "$REPO_ROOT/distros/dracut/90mwboot/mwboot-pre-mount.sh"
@@ -225,29 +226,29 @@ generic_mount_assert "$WORK/logs/dracut-vhd-att.log"
 
 run_in "$WORK/efivars" ntfs dracut-move.log \
     sh "$REPO_ROOT/distros/dracut/90mwboot/mwboot-move-host.sh"
-chk "宿主分区搬进真实根 /host" "$WORK/logs/dracut-move.log" "MOVE $WORK/vds $WORK/newroot/host"
-assert_host_unit "dracut 把 host.mount 装进真实根 systemd 目录" \
+chk "host partition moved into real root /host" "$WORK/logs/dracut-move.log" "MOVE $WORK/vds $WORK/newroot/host"
+assert_host_unit "dracut installs host.mount into real-root systemd dir" \
     "$WORK/newroot/run/systemd/system/host.mount"
 
 run_in "$WORK/efivars" ntfs dracut-shutdown.log \
     sh "$REPO_ROOT/distros/dracut/90mwboot/mwboot-shutdown.sh"
-chk "关机断 nbd（--disconnect）" "$WORK/logs/dracut-shutdown.log" "QEMUNBD[--disconnect $WORK/nbd0]"
-chk "关机卸载 /host" "$WORK/logs/dracut-shutdown.log" "UMOUNT[$WORK/newroot/host]"
+chk "shutdown disconnects nbd (--disconnect)" "$WORK/logs/dracut-shutdown.log" "QEMUNBD[--disconnect $WORK/nbd0]"
+chk "shutdown unmounts /host" "$WORK/logs/dracut-shutdown.log" "UMOUNT[$WORK/newroot/host]"
 
-echo "== 4. dracut parse 钩子（need_shutdown 门控） =="
+echo "== 4. dracut parse hook (need_shutdown gate) =="
 OUT=$(run_in "$WORK/efivars" ntfsparse parse-pos.log \
     sh "$REPO_ROOT/distros/dracut/90mwboot/parse-mwboot.sh")
 if [ "$OUT" = "need_shutdown" ]; then
-    ok "有契约变量时 stdout 恰好为 need_shutdown"
+    ok "stdout is exactly need_shutdown when contract var exists"
 else
-    bad "有契约变量时 stdout 应为 need_shutdown，实际：[$OUT]"
+    bad "stdout should be need_shutdown when contract var exists, got: [$OUT]"
 fi
 OUT=$(run_in "$WORK/efivars-empty" ntfs parse-neg.log \
     sh "$REPO_ROOT/distros/dracut/90mwboot/parse-mwboot.sh")
 if [ -z "$OUT" ]; then
-    ok "无契约变量时零输出（普通本机引导不受影响）"
+    ok "no output when contract var missing (normal boots unaffected)"
 else
-    bad "无契约变量时 stdout 应为空，实际：[$OUT]"
+    bad "stdout should be empty when contract var missing, got: [$OUT]"
 fi
 
 echo "== 5. initramfs-tools =="
@@ -257,7 +258,7 @@ attach_assert "$WORK/logs/it-ntfs-att.log" raw \
     "$WORK/vds/Ubuntu2204/Ubuntu-22.04.2-L3.vhdx" \
     "9be5a3cb-d2a6-4f54-bfeb-c1bd3d0497c6"
 ntfs_assert "$WORK/logs/it-ntfs-att.log"
-assert_host_unit "initramfs-tools 生成 host.mount 状态文件" "$WORK/state/mwboot-host.mount"
+assert_host_unit "initramfs-tools writes host.mount state file" "$WORK/state/mwboot-host.mount"
 
 run_in "$WORK/efivars2" exfat it-vhd-att.log \
     sh -e "$REPO_ROOT/distros/initramfs-tools/scripts/local-top/mwboot"
@@ -267,17 +268,17 @@ generic_mount_assert "$WORK/logs/it-vhd-att.log"
 
 run_in "$WORK/efivars" ntfs it-move.log \
     sh -e "$REPO_ROOT/distros/initramfs-tools/scripts/local-bottom/mwboot"
-chk "宿主分区搬进真实根 /host" "$WORK/logs/it-move.log" "MOVE $WORK/vds $WORK/newroot/host"
-assert_host_unit "initramfs-tools 把 host.mount 装进真实根 systemd 目录" \
+chk "host partition moved into real root /host" "$WORK/logs/it-move.log" "MOVE $WORK/vds $WORK/newroot/host"
+assert_host_unit "initramfs-tools installs host.mount into real-root systemd dir" \
     "$WORK/newroot/run/systemd/system/host.mount"
 
 # exitrd/关机脚本静态检查（无 systemd 重入环境，无法动态执行）
 IT_SHUTDOWN="$REPO_ROOT/distros/initramfs-tools/shutdown"
 if grep -qs 'shutdown(verb=' "$IT_SHUTDOWN" && grep -qs -- '--disconnect' "$IT_SHUTDOWN" \
    && grep -qs 'poweroff -f' "$IT_SHUTDOWN" && grep -qs 'reboot  -f' "$IT_SHUTDOWN"; then
-    ok "exitrd /shutdown 内容（断 nbd + 最终动作 + verb 标记）"
+    ok "exitrd /shutdown content (nbd disconnect + final action + verb marker)"
 else
-    bad "exitrd /shutdown 内容缺失（断 nbd/最终动作/verb 标记）"
+    bad "exitrd /shutdown content incomplete (nbd disconnect + final action + verb marker)"
 fi
 
 echo "== 6. mkinitcpio =="
@@ -287,7 +288,7 @@ attach_assert "$WORK/logs/mkd-ntfs-att.log" raw \
     "$WORK/vds/Ubuntu2204/Ubuntu-22.04.2-L3.vhdx" \
     "9be5a3cb-d2a6-4f54-bfeb-c1bd3d0497c6"
 ntfs_assert "$WORK/logs/mkd-ntfs-att.log"
-assert_host_unit "mkinitcpio 生成 host.mount 状态文件" "$WORK/state/mwboot-host.mount"
+assert_host_unit "mkinitcpio writes host.mount state file" "$WORK/state/mwboot-host.mount"
 
 run_in "$WORK/efivars2" exfat mkd-vhd-att.log \
     sh -c '. "$1"; run_hook' sh "$REPO_ROOT/distros/mkinitcpio/initcpio/hooks/mwboot"
@@ -297,29 +298,29 @@ generic_mount_assert "$WORK/logs/mkd-vhd-att.log"
 
 run_in "$WORK/efivars" ntfs mkd-late.log \
     sh -c '. "$1"; run_latehook' sh "$REPO_ROOT/distros/mkinitcpio/initcpio/hooks/mwboot"
-chk "run_latehook 搬移 /host" "$WORK/logs/mkd-late.log" "MOVE $WORK/vds $WORK/newroot/host"
-assert_host_unit "mkinitcpio 把 host.mount 装进真实根 systemd 目录" \
+chk "run_latehook moves /host" "$WORK/logs/mkd-late.log" "MOVE $WORK/vds $WORK/newroot/host"
+assert_host_unit "mkinitcpio installs host.mount into real-root systemd dir" \
     "$WORK/newroot/run/systemd/system/host.mount"
 
 run_in "$WORK/efivars" ntfs mkd-cleanup.log \
     sh -c '. "$1"; run_cleanuphook' sh "$REPO_ROOT/distros/mkinitcpio/initcpio/hooks/mwboot"
-chk "run_cleanuphook 断 nbd" "$WORK/logs/mkd-cleanup.log" "QEMUNBD[--disconnect $WORK/nbd0]"
-chk "run_cleanuphook 卸载 /host" "$WORK/logs/mkd-cleanup.log" "UMOUNT[$WORK/newroot/host]"
+chk "run_cleanuphook disconnects nbd" "$WORK/logs/mkd-cleanup.log" "QEMUNBD[--disconnect $WORK/nbd0]"
+chk "run_cleanuphook unmounts /host" "$WORK/logs/mkd-cleanup.log" "UMOUNT[$WORK/newroot/host]"
 
-echo "== 7. setup.sh（dry-run，无人值守安装脚本） =="
+echo "== 7. setup.sh (dry-run, unattended installer) =="
 SETUP_OUT=$(sh "$REPO_ROOT/setup.sh" --dry-run 2>&1)
 case "$SETUP_OUT" in
-    *mkinitcpio*|*initramfs-tools*|*dracut*) ok "setup.sh 自行检测并选择单一体系" ;;
-    *) bad "setup.sh 未正确检测体系（输出：$SETUP_OUT)";;
+    *mkinitcpio*|*initramfs-tools*|*dracut*) ok "setup.sh detects and selects a single system" ;;
+    *) bad "setup.sh failed to detect a system (output: $SETUP_OUT)";;
 esac
 setup_check() {
-    # setup_check <体系名> <期望关键词1> <期望关键词2>
+    # setup_check <system> <expected keyword 1> <expected keyword 2>
     _sys=$1; _kw1=$2; _kw2=$3
     _out=$(MW_INITRAMFS_SYSTEM="$_sys" sh "$REPO_ROOT/setup.sh" --dry-run 2>&1)
     if printf '%s' "$_out" | grep -qF "$_kw1" && printf '%s' "$_out" | grep -qF "$_kw2"; then
-        ok "setup.sh --dry-run[$_sys]（含 $_kw1 / $_kw2）"
+        ok "setup.sh --dry-run[$_sys] (has $_kw1 / $_kw2)"
     else
-        bad "setup.sh --dry-run[$_sys] 缺关键词（$_kw1/$_kw2）：$(printf '%s' "$_out" | tail -3)"
+        bad "setup.sh --dry-run[$_sys] missing keywords ($_kw1/$_kw2): $(printf '%s' "$_out" | tail -3)"
     fi
 }
 setup_check mkinitcpio "mkinitcpio -P" "/usr/lib/initcpio/hooks/mwboot"
@@ -327,10 +328,10 @@ setup_check initramfs-tools "update-initramfs -u" "/usr/share/mwboot/shutdown"
 setup_check dracut "dracut -f" "modules.d/90mwboot"
 
 echo
-echo "== 结果：ok=$PASS fail=$FAIL 语法失败=$SYNTAX_FAIL =="
+echo "== Result: ok=$PASS fail=$FAIL syntax_fail=$SYNTAX_FAIL =="
 if [ "$FAIL" -eq 0 ] && [ "$SYNTAX_FAIL" -eq 0 ]; then
     echo "PASS"
     exit 0
 fi
-echo "SMOKE FAILED（详见上方 FAIL 行；各运行日志在 $WORK/logs，退出后自动清理）"
+echo "SMOKE FAILED (see FAIL lines above; per-run logs in $WORK/logs, auto-cleaned on exit)"
 exit 1
