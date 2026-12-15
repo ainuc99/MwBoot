@@ -1,0 +1,38 @@
+#!/bin/bash
+
+build() {
+    # 依赖缺失（非云固件环境）时跳过，避免 mkinitcpio 构建失败（DESIGN.md §6.2）
+    if ! command -v qemu-nbd >/dev/null 2>&1; then
+        echo "mwboot: qemu-nbd not found, skip (install qemu-utils for Multiware v1 boot)"
+        return 0
+    fi
+
+    add_binary qemu-nbd
+    add_binary blkid
+
+    # ntfs-3g 可选：内核无 ntfs3 时的宿主 NTFS 回退挂载路径
+    if command -v ntfs-3g >/dev/null 2>&1; then
+        add_binary ntfs-3g
+    fi
+
+    add_module nbd
+    add_module fuse
+
+    # 可选内核模块（老内核可能没有 ntfs3/exfat/efivarfs）：缺件静默跳过
+    for m in ntfs3 exfat efivarfs; do
+        add_checked_modules "$m"
+    done
+
+    # ntfs-3g（FUSE）传统上需要 /var/lock
+    add_dir /var/lock
+
+    add_runscript
+}
+
+help() {
+    cat <<HELPEOF
+This hook enables the Multiware v1 contract for the initramfs: it reads the
+MwVDInfo EFI variable, mounts the host partition and attaches the image file
+via qemu-nbd (see DESIGN.md in the repository root).
+HELPEOF
+}

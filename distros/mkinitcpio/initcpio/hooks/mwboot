@@ -1,0 +1,135 @@
+#!/usr/bin/ash
+# mkinitcpio 钩子：云固件 v1 契约解析与 qemu-nbd 挂接（DESIGN.md 第 3/4 章）。
+# 安装到 /usr/lib/initcpio/hooks/mwboot；打包见 install/mwboot。
+#   run_hook        root 挂载前挂接虚拟盘（STEP 0~4）
+#   run_latehook    root 挂载后把宿主分区搬进 /new_root/host（STEP 6）
+#   run_cleanuphook 关机/重启清理（§5.8）
+
+# 环境路径（缺省 = 生产路径；沙箱/调试用 MW_* 覆盖，DESIGN.md §5.9）
+mwboot_env() {
+    EFIVARS_DIR="${MW_EFIVARS_DIR:-/sys/firmware/efi/efivars}"
+    VD_MNT="${MW_VD_MNT:-/run/initramfs/vds}"
+    NBD_DEV="${MW_NBD_DEV:-/dev/nbd0}"
+    MW_VDINFO_VAR="$EFIVARS_DIR/MwVDInfo-d5b8d8f4-3ff0-4b43-81d5-4af802412a84"
+}
+
+# 检测并挂载 efivarfs；非云固件启动返回 1（DESIGN.md §5.1）
+mwboot_probe() {
+    mwboot_env
+    if ! mountpoint -q "$EFIVARS_DIR" 2>/dev/null; then
+        mount -t efivarfs none "$EFIVARS_DIR" 2>/dev/null || return 1
+    fi
+    [ -e "$MW_VDINFO_VAR" ] || return 1
+    return 0
+}
+
+run_hook() {
+    # STEP 0 探测：非云固件启动静默跳过
+    mwboot_probe || { echo "mwboot: not a Multiware v1 boot, skip"; return 0; }
+
+    # STEP 1 剥 4 字节属性头并解析字段（DESIGN.md §5.2）
+    MW_VDINFO_TEXT=$(dd if="$MW_VDINFO_VAR" bs=4 skip=1 2>/dev/null | tr -d '\000\r')
+    [ -n "$MW_VDINFO_TEXT" ] || { echo "mwboot: empty MwVDInfo payload"; return 0; }
+
+    MW_VER=""; MW_PARTGUID=""; MW_FSTYPE=""; MW_VDISK=""; MW_VDTYPE=""
+    for _kv in $MW_VDINFO_TEXT; do
+        case "$_kv" in
+            ver=*)      MW_VER=${_kv#ver=} ;;
+            partguid=*) MW_PARTGUID=$(printf '%s' "${_kv#partguid=}" | tr 'A-Z' 'a-z') ;;
+            vdisk=*)    MW_VDISK=$(printf '%s' "${_kv#vdisk=}" | tr '\\' '/') ;;
+            vdtype=*)   MW_VDTYPE=${_kv#vdtype=} ;;
+            fstype=*)   MW_FSTYPE=${_kv#fstype=} ;;
+        esac
+    done
+    [ -n "$MW_VDISK" ] || { echo "mwboot: no vdisk in MwVDInfo payload"; return 0; }
+    echo "mwboot: ver=${MW_VER:-?} partguid=$MW_PARTGUID vdisk=$MW_VDISK vdtype=${MW_VDTYPE:-?}"
+
+    # STEP 2 定位宿主设备（有界等待 udev 扫盘）
+    HOSTDEV=""
+    i=0
+    while [ $i -lt 30 ] && [ -z "$HOSTDEV" ]; do
+        HOSTDEV=$(blkid -t "PARTUUID=$MW_PARTGUID" -o device 2>/dev/null)
+        if [ -z "$HOSTDEV" ]; then
+            sleep 1; i=$((i+1))
+        fi
+    done
+    [ -n "$HOSTDEV" ] || { echo "mwboot: host partition PARTUUID=$MW_PARTGUID not found"; return 0; }
+    echo "mwboot: host device $HOSTDEV"
+
+    # STEP 3 探测宿主分区类型并挂载（DESIGN.md §5.3：ntfs→ntfs3 内核→ntfs-3g 回退链）
+    HOST_FSTYPE=$(blkid -s TYPE -o value "$HOSTDEV" 2>/dev/null)
+    [ -n "$HOST_FSTYPE" ] || HOST_FSTYPE=${MW_FSTYPE}
+    mkdir -p "$VD_MNT"
+    case "${HOST_FSTYPE}" in
+        ntfs|ntfs3)
+            modprobe ntfs3 2>/dev/null || true
+            if ! mount -t ntfs3 -o rw "$HOSTDEV" "$VD_MNT" 2>/dev/null; then
+                echo "mwboot: ntfs3 mount failed, fall back to ntfs-3g"
+                modprobe fuse 2>/dev/null || true
+                ntfs-3g -o rw,force "$HOSTDEV" "$VD_MNT" || { echo "mwboot: ntfs-3g mount failed"; return 0; }
+            fi
+            ;;
+        *)
+            mount -o rw "$HOSTDEV" "$VD_MNT" || { echo "mwboot: mount host partition ($HOST_FSTYPE) failed"; return 0; }
+            ;;
+    esac
+    echo "mwboot: host mounted at $VD_MNT (${HOST_FSTYPE})"
+
+    # STEP 4 nbd 挂接（DESIGN.md §5.4）
+    QFMT="$MW_VDTYPE"
+    case "$QFMT" in
+        vhd) QFMT=vpc ;;
+        raw|vpc|vhdx) ;;
+        *) echo "mwboot: unknown vdtype '$MW_VDTYPE', try raw"; QFMT=raw ;;
+    esac
+
+    modprobe nbd max_part=16 2>/dev/null || true
+    i=0
+    while [ $i -lt 10 ] && [ ! -e "$NBD_DEV" ]; do
+        sleep 1; i=$((i+1))
+    done
+    [ -e "$NBD_DEV" ] || { echo "mwboot: $NBD_DEV unavailable after modprobe nbd"; return 0; }
+
+    if ! qemu-nbd --fork --connect="$NBD_DEV" --format="$QFMT" "$VD_MNT$MW_VDISK"; then
+        if [ "$QFMT" != "auto" ]; then
+            echo "mwboot: connect with --format=$QFMT failed, retry auto"
+            qemu-nbd --fork --connect="$NBD_DEV" --format=auto "$VD_MNT$MW_VDISK" || { echo "mwboot: qemu-nbd auto connect failed"; return 0; }
+        else
+            echo "mwboot: qemu-nbd connect failed for $VD_MNT$MW_VDISK"; return 0
+        fi
+    fi
+    echo "mwboot: nbd attached $NBD_DEV <= $VD_MNT$MW_VDISK ($QFMT)"
+
+    # 等分区可见（30 次×1s 有界；superfloppy 无分区表时不阻断）
+    i=0
+    while [ $i -lt 30 ]; do
+        [ -e "${NBD_DEV}p1" ] && break
+        sleep 1; i=$((i+1))
+    done
+    return 0
+}
+
+run_latehook() {
+    # root 已挂载：宿主分区搬进真实根 /host（DESIGN.md §5.7）
+    mwboot_env
+    ROOT_MNT="${MW_ROOT_MNT:-${NEWROOT:-/new_root}}"
+    [ -e "$MW_VDINFO_VAR" ] || return 0
+    [ -d "$ROOT_MNT" ] || { echo "mwboot: no root at $ROOT_MNT, skip host move"; return 0; }
+    mkdir -p "$ROOT_MNT/host"
+    if mount --move "$VD_MNT" "$ROOT_MNT/host" 2>/dev/null; then
+        echo "mwboot: host moved to $ROOT_MNT/host"
+    else
+        echo "mwboot: host move failed (stays at $VD_MNT)"
+    fi
+    return 0
+}
+
+run_cleanuphook() {
+    # 关机/重启清理（DESIGN.md §5.8）
+    mwboot_env
+    ROOT_MNT="${MW_ROOT_MNT:-${NEWROOT:-/new_root}}"
+    qemu-nbd --disconnect "$NBD_DEV" 2>/dev/null && echo "mwboot: $NBD_DEV disconnected"
+    umount "$ROOT_MNT/host" 2>/dev/null || umount "$VD_MNT" 2>/dev/null
+    umount "$EFIVARS_DIR" 2>/dev/null
+    return 0
+}
