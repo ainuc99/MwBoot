@@ -9,7 +9,14 @@
 #
 # raid1
 # sd_mod
-mwvd
+
+# 云固件 v1 契约所需模块（DESIGN.md §6.1）：
+#   nbd      镜像虚拟盘（max_part 决定镜像内可见分区数）
+#   ntfs3/exfat  宿主分区内核挂载
+#   efivarfs 契约变量读取通道
+#   fuse     ntfs-3g 回退后端
+nbd max_part=16
 ntfs3
 exfat
 efivarfs
+fuse

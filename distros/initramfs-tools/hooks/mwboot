@@ -1,0 +1,44 @@
+#!/bin/sh -e
+# initramfs hook：把云固件 v1 契约（qemu-nbd 用户空间）运行期工具与内核模块带进 initramfs。
+# 安装到 /etc/initramfs-tools/hooks/mwboot（DESIGN.md §6.1）。
+
+PREREQ=""
+
+# Output pre-requisites
+prereqs()
+{
+        echo "$PREREQ"
+}
+
+case "$1" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+# 非云固件环境可缺 qemu-nbd：跳过打包并提示，不阻断 update-initramfs（DESIGN.md §6.2）
+if ! QEMU_NBD=$(command -v qemu-nbd); then
+        echo "mwboot: qemu-nbd not found, skip (install qemu-utils for Multiware v1 boot)"
+        exit 0
+fi
+
+copy_exec "$QEMU_NBD" /sbin
+
+# ntfs-3g 可选：内核无 ntfs3 时的宿主 NTFS 回退挂载路径
+if NTFS3G=$(command -v ntfs-3g); then
+        copy_exec "$NTFS3G" /sbin
+fi
+
+# blkid：定位宿主分区（PARTUUID）与探测文件系统类型
+if BLKID=$(command -v blkid); then
+        copy_exec "$BLKID" /sbin
+fi
+
+# nbd：镜像虚拟盘；fuse：ntfs-3g 后端；ntfs3/exfat：宿主分区内核挂载；efivarfs：契约读取
+# 老内核可能没有 ntfs3/exfat：缺件仅警告，ntfs-3g/直挂路径仍可用
+for m in nbd fuse ntfs3 exfat efivarfs; do
+        manual_add_modules "$m" || true
+done
