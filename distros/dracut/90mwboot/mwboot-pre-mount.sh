@@ -7,6 +7,8 @@
 EFIVARS_DIR="${MW_EFIVARS_DIR:-/sys/firmware/efi/efivars}"
 VD_MNT="${MW_VD_MNT:-/run/initramfs/vds}"
 NBD_DEV="${MW_NBD_DEV:-/dev/nbd0}"
+ALIAS_DIR="${MW_ALIAS_DIR:-/sbin}"
+STATE_DIR="${MW_STATE_DIR:-/run}"
 MW_VDINFO_VAR="$EFIVARS_DIR/MwVDInfo-d5b8d8f4-3ff0-4b43-81d5-4af802412a84"
 
 # STEP 0 探测（DESIGN.md §5.1）：非云固件启动静默退出
@@ -55,9 +57,11 @@ case "${HOST_FSTYPE}" in
     ntfs|ntfs3)
         modprobe ntfs3 2>/dev/null || true
         if ! mount -t ntfs3 -o rw "$HOSTDEV" "$VD_MNT" 2>/dev/null; then
+            # ntfs-3g 以 @argv[0] 调用：systemd 关机豁免（DESIGN.md §5.8）
             echo "mwboot: ntfs3 mount failed, fall back to ntfs-3g"
             modprobe fuse 2>/dev/null || true
-            ntfs-3g -o rw,force "$HOSTDEV" "$VD_MNT" || {
+            ln -sfn "$(command -v ntfs-3g)" "$ALIAS_DIR/@ntfs-3g" 2>/dev/null || true
+            @ntfs-3g -o rw,force "$HOSTDEV" "$VD_MNT" || {
                 echo "mwboot: ntfs-3g mount failed"; exit 0; }
         fi
         ;;
@@ -67,6 +71,18 @@ case "${HOST_FSTYPE}" in
         ;;
 esac
 echo "mwboot: host mounted at $VD_MNT (${HOST_FSTYPE})"
+
+# 生成 systemd host.mount 单元（供 pre-pivot 阶段搬进真实根的 /run/systemd/system，
+# 让 systemd 有序关机时按单元卸载宿主分区；DESIGN.md §5.8）
+{
+    echo "[Unit]"
+    echo "Description=Multiware host partition ($HOSTDEV)"
+    echo "Conflicts=umount.target"
+    echo
+    echo "[Mount]"
+    echo "What=$HOSTDEV"
+    echo "Where=/host"
+} > "$STATE_DIR"/mwboot-host.mount
 
 # STEP 4 nbd 挂接（DESIGN.md §5.4）
 QFMT="$MW_VDTYPE"
@@ -83,10 +99,15 @@ while [ $i -lt 10 ] && [ ! -e "$NBD_DEV" ]; do
 done
 [ -e "$NBD_DEV" ] || { echo "mwboot: $NBD_DEV unavailable after modprobe nbd"; exit 0; }
 
-if ! qemu-nbd --fork --connect="$NBD_DEV" --format="$QFMT" "$VD_MNT$MW_VDISK"; then
+# qemu-nbd 以 @argv[0] 裸名调用（软链 @qemu-nbd）：systemd 关机 SIGTERM/SIGKILL 波豁免
+#（root 且 argv[0] 以 @ 开头的进程不杀，root 存储守护进程官方约定，DESIGN.md §5.8），
+# 否则 nbd 服务会在 umount 前被杀、根文件系统收尾写丢失。配合 ntfs-3g 的 @ntfs-3g 一并豁免。
+ln -sfn "$(command -v qemu-nbd)" "$ALIAS_DIR/@qemu-nbd" 2>/dev/null || true
+
+if ! @qemu-nbd --fork --connect="$NBD_DEV" --format="$QFMT" "$VD_MNT$MW_VDISK"; then
     if [ "$QFMT" != "auto" ]; then
         echo "mwboot: connect with --format=$QFMT failed, retry auto"
-        qemu-nbd --fork --connect="$NBD_DEV" --format=auto "$VD_MNT$MW_VDISK" || {
+        @qemu-nbd --fork --connect="$NBD_DEV" --format=auto "$VD_MNT$MW_VDISK" || {
             echo "mwboot: qemu-nbd auto connect failed"; exit 0; }
     else
         echo "mwboot: qemu-nbd connect failed for $VD_MNT$MW_VDISK"; exit 0
