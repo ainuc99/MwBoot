@@ -1,0 +1,277 @@
+#!/bin/sh
+# 沙箱冒烟：不起 QEMU、不真机，用命令替身 + 伪造 efivarfs 验证三体系脚本的
+# 挂接/搬移/清理链路（DESIGN.md §7.2）。
+# 用法（任意 POSIX sh，dash/bash 均可）：
+#     Test/mwboot-smoke/run-smoke.sh
+# 依赖：dash（语法门禁 + sh -e 执行）、busybox（ash -n）、bash（构建期脚本语法）。
+
+set -u
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+WORK=$(mktemp -d) || exit 1
+# MW_KEEP_WORK=1 时保留现场（冒烟日志在 $WORK/logs），便于排查断言
+if [ "${MW_KEEP_WORK:-0}" != "1" ]; then
+    trap 'rm -rf "$WORK"' EXIT INT TERM
+fi
+
+PASS=0
+FAIL=0
+SYNTAX_FAIL=0
+
+ok()  { echo "  ok   - $1"; PASS=$((PASS+1)); }
+bad() { echo "  FAIL - $1"; FAIL=$((FAIL+1)); }
+chk() {
+    # chk <用例名> <日志文件> <grep -F 模式>
+    if grep -qF -- "$3" "$2" 2>/dev/null; then ok "$1"; else bad "$1（日志缺：$3）"; fi
+}
+chk_not() {
+    if grep -qF -- "$3" "$2" 2>/dev/null; then bad "$1（不应出现：$3）"; else ok "$1（无：$3）"; fi
+}
+
+echo "== 1. 静态语法门禁 =="
+for f in \
+    distros/dracut/90mwboot/parse-mwboot.sh \
+    distros/dracut/90mwboot/mwboot-pre-mount.sh \
+    distros/dracut/90mwboot/mwboot-move-host.sh \
+    distros/dracut/90mwboot/mwboot-shutdown.sh \
+    distros/initramfs-tools/hooks/mwboot \
+    distros/initramfs-tools/scripts/local-top/mwboot \
+    distros/initramfs-tools/scripts/local-bottom/mwboot \
+; do
+    if dash -n "$REPO_ROOT/$f" 2>"$WORK/syn.err"; then
+        ok "dash -n $f"
+    else
+        bad "dash -n $f：$(cat "$WORK/syn.err")"; SYNTAX_FAIL=1
+    fi
+done
+if busybox ash -n "$REPO_ROOT/distros/mkinitcpio/initcpio/hooks/mwboot" 2>"$WORK/syn.err"; then
+    ok "busybox ash -n distros/mkinitcpio/initcpio/hooks/mwboot"
+else
+    bad "ash -n 失败：$(cat "$WORK/syn.err")"; SYNTAX_FAIL=1
+fi
+for f in \
+    distros/dracut/90mwboot/module-setup.sh \
+    distros/mkinitcpio/initcpio/install/mwboot \
+    distros/mkinitcpio/mkinitcpio.conf \
+; do
+    if bash -n "$REPO_ROOT/$f" 2>"$WORK/syn.err"; then
+        ok "bash -n $f"
+    else
+        bad "bash -n $f：$(cat "$WORK/syn.err")"; SYNTAX_FAIL=1
+    fi
+done
+
+echo "== 2. 冒烟环境 =="
+mkdir -p "$WORK/bin" "$WORK/efivars" "$WORK/efivars2" "$WORK/efivars-empty" \
+         "$WORK/vds" "$WORK/newroot" "$WORK/logs"
+
+# ---- 命令替身（全部记录到 SMOKE_LOG）----
+cat > "$WORK/bin/mount" <<'TEOF'
+#!/bin/sh
+echo "MOUNT[$*]" >> "$SMOKE_LOG"
+case " $* " in
+    *" -t efivarfs "*) echo "EFIVARS_MOUNT" >> "$SMOKE_LOG"; exit 0 ;;
+esac
+if [ "${1-}" = "--move" ]; then
+    echo "MOVE ${2-} ${3-}" >> "$SMOKE_LOG"; exit 0
+fi
+if [ "${1-}" = "-t" ] && [ "${2-}" = "ntfs3" ]; then
+    echo "NTFS3_TRY" >> "$SMOKE_LOG"
+    exit 1                     # 模拟内核无 ntfs3 → 触发 ntfs-3g 回退
+fi
+exit 0
+TEOF
+
+cat > "$WORK/bin/blkid" <<'TEOF'
+#!/bin/sh
+echo "BLKID[$*]" >> "$SMOKE_LOG"
+case "${1-}" in
+    -t) echo "/dev/sda2" ;;    # PARTUUID=X -o device
+    -s) echo "${SMOKE_HOST_TYPE}" ;;
+esac
+exit 0
+TEOF
+
+cat > "$WORK/bin/ntfs-3g" <<'TEOF'
+#!/bin/sh
+echo "NTFS3G[$*]" >> "$SMOKE_LOG"
+exit 0
+TEOF
+
+cat > "$WORK/bin/modprobe" <<'TEOF'
+#!/bin/sh
+echo "MODPROBE[$*]" >> "$SMOKE_LOG"
+if [ "${1-}" = "nbd" ]; then
+    touch "$SMOKE_NBD_DEV" 2>/dev/null || true   # 模拟驱动创建设备节点
+fi
+exit 0
+TEOF
+
+cat > "$WORK/bin/qemu-nbd" <<'TEOF'
+#!/bin/sh
+echo "QEMUNBD[$*]" >> "$SMOKE_LOG"
+case " $* " in
+    *" --connect="*)
+        touch "$SMOKE_NBD_DEV" 2>/dev/null || true    # 模拟连接成功后
+        touch "${SMOKE_NBD_DEV}p1" 2>/dev/null || true # 分区可见
+        ;;
+esac
+exit 0
+TEOF
+
+cat > "$WORK/bin/sleep" <<'TEOF'
+#!/bin/sh
+exit 0
+TEOF
+
+cat > "$WORK/bin/mountpoint" <<'TEOF'
+#!/bin/sh
+exit 1
+TEOF
+
+cat > "$WORK/bin/umount" <<'TEOF'
+#!/bin/sh
+echo "UMOUNT[$*]" >> "$SMOKE_LOG"
+exit 0
+TEOF
+
+chmod +x "$WORK"/bin/*
+
+# ---- 夹具 ----
+# 夹具 1：仓库真实样本 vdinfo.txt（含 4 字节属性头 + CRLF；ntfs + vdtype=raw + .vhdx 文件）
+cp "$REPO_ROOT/vdinfo.txt" \
+    "$WORK/efivars/MwVDInfo-d5b8d8f4-3ff0-4b43-81d5-4af802412a84"
+# 夹具 2：合成样本（仅 LF；exfat + vdtype=vhd → 断言 vpc 映射与通用挂载链）
+printf '\007\000\000\000ver=1\npartguid=11111111-2222-3333-4444-555555555555 fstype=exfat vdisk=\\A\\win.vhd vdtype=vhd' \
+    > "$WORK/efivars2/MwVDInfo-d5b8d8f4-3ff0-4b43-81d5-4af802412a84"
+
+# ---- 执行器：统一环境注入 ----
+run_in() {
+    # run_in <fixture目录> <宿主fstype> <日志名> <命令...>
+    _fix=$1; _fstype=$2; _log="$WORK/logs/$3"; shift 3
+    env MW_EFIVARS_DIR="$_fix" \
+        MW_VD_MNT="$WORK/vds" \
+        MW_NBD_DEV="$WORK/nbd0" \
+        MW_ROOT_MNT="$WORK/newroot" \
+        rootmnt="$WORK/newroot" \
+        NEWROOT="$WORK/newroot" \
+        PATH="$WORK/bin:$PATH" \
+        SMOKE_LOG="$_log" \
+        SMOKE_NBD_DEV="$WORK/nbd0" \
+        SMOKE_HOST_TYPE="$_fstype" \
+        "$@"
+}
+
+# ---- 挂接阶段通用断言 ----
+attach_assert() {
+    # attach_assert <日志> <期望format> <期望镜像路径> <期望partguid小写>
+    _log=$1; _fmt=$2; _path=$3; _guid=$4
+    chk "契约变量探测（efivarfs 挂载）" "$_log" "EFIVARS_MOUNT"
+    chk "4 字节属性头剥离后 partguid 小写命中 blkid" "$_log" "PARTUUID=$_guid"
+    chk "宿主设备探测（blkid TYPE）" "$_log" "BLKID[-s TYPE -o value /dev/sda2]"
+    chk "nbd 模块加载（max_part=16）" "$_log" "MODPROBE[nbd max_part=16]"
+    chk "qemu-nbd 挂接（--connect）" "$_log" "--connect=$WORK/nbd0"
+    chk "qemu-nbd 格式映射（--format=$_fmt）" "$_log" "--format=$_fmt"
+    chk "镜像路径（反斜杠转斜杠）" "$_log" "$_path"
+}
+# NTFS 回退链断言
+ntfs_assert() {
+    _log=$1
+    chk "ntfs3 内核挂载尝试" "$_log" "NTFS3_TRY"
+    chk "ntfs-3g 回退挂载" "$_log" "NTFS3G[-o rw,force /dev/sda2 $WORK/vds]"
+}
+# 通用挂载链断言（exfat 等）
+generic_mount_assert() {
+    _log=$1
+    chk "宿主分区直挂（generic mount）" "$_log" "MOUNT[-o rw /dev/sda2 $WORK/vds]"
+    chk_not "不触发 ntfs3 尝试链" "$_log" "NTFS3_TRY"
+}
+
+echo "== 3. dracut 90mwboot =="
+run_in "$WORK/efivars" ntfs dracut-ntfs-att.log \
+    sh "$REPO_ROOT/distros/dracut/90mwboot/mwboot-pre-mount.sh"
+attach_assert "$WORK/logs/dracut-ntfs-att.log" raw \
+    "$WORK/vds/Ubuntu2204/Ubuntu-22.04.2-L3.vhdx" \
+    "9be5a3cb-d2a6-4f54-bfeb-c1bd3d0497c6"
+ntfs_assert "$WORK/logs/dracut-ntfs-att.log"
+
+run_in "$WORK/efivars2" exfat dracut-vhd-att.log \
+    sh "$REPO_ROOT/distros/dracut/90mwboot/mwboot-pre-mount.sh"
+attach_assert "$WORK/logs/dracut-vhd-att.log" vpc \
+    "$WORK/vds/A/win.vhd" "11111111-2222-3333-4444-555555555555"
+generic_mount_assert "$WORK/logs/dracut-vhd-att.log"
+
+run_in "$WORK/efivars" ntfs dracut-move.log \
+    sh "$REPO_ROOT/distros/dracut/90mwboot/mwboot-move-host.sh"
+chk "宿主分区搬进真实根 /host" "$WORK/logs/dracut-move.log" "MOVE $WORK/vds $WORK/newroot/host"
+
+run_in "$WORK/efivars" ntfs dracut-shutdown.log \
+    sh "$REPO_ROOT/distros/dracut/90mwboot/mwboot-shutdown.sh"
+chk "关机断 nbd（--disconnect）" "$WORK/logs/dracut-shutdown.log" "QEMUNBD[--disconnect $WORK/nbd0]"
+chk "关机卸载 /host" "$WORK/logs/dracut-shutdown.log" "UMOUNT[$WORK/newroot/host]"
+
+echo "== 4. dracut parse 钩子（need_shutdown 门控） =="
+OUT=$(run_in "$WORK/efivars" ntfsparse parse-pos.log \
+    sh "$REPO_ROOT/distros/dracut/90mwboot/parse-mwboot.sh")
+if [ "$OUT" = "need_shutdown" ]; then
+    ok "有契约变量时 stdout 恰好为 need_shutdown"
+else
+    bad "有契约变量时 stdout 应为 need_shutdown，实际：[$OUT]"
+fi
+OUT=$(run_in "$WORK/efivars-empty" ntfs parse-neg.log \
+    sh "$REPO_ROOT/distros/dracut/90mwboot/parse-mwboot.sh")
+if [ -z "$OUT" ]; then
+    ok "无契约变量时零输出（普通本机引导不受影响）"
+else
+    bad "无契约变量时 stdout 应为空，实际：[$OUT]"
+fi
+
+echo "== 5. initramfs-tools =="
+run_in "$WORK/efivars" ntfs it-ntfs-att.log \
+    sh -e "$REPO_ROOT/distros/initramfs-tools/scripts/local-top/mwboot"
+attach_assert "$WORK/logs/it-ntfs-att.log" raw \
+    "$WORK/vds/Ubuntu2204/Ubuntu-22.04.2-L3.vhdx" \
+    "9be5a3cb-d2a6-4f54-bfeb-c1bd3d0497c6"
+ntfs_assert "$WORK/logs/it-ntfs-att.log"
+
+run_in "$WORK/efivars2" exfat it-vhd-att.log \
+    sh -e "$REPO_ROOT/distros/initramfs-tools/scripts/local-top/mwboot"
+attach_assert "$WORK/logs/it-vhd-att.log" vpc \
+    "$WORK/vds/A/win.vhd" "11111111-2222-3333-4444-555555555555"
+generic_mount_assert "$WORK/logs/it-vhd-att.log"
+
+run_in "$WORK/efivars" ntfs it-move.log \
+    sh -e "$REPO_ROOT/distros/initramfs-tools/scripts/local-bottom/mwboot"
+chk "宿主分区搬进真实根 /host" "$WORK/logs/it-move.log" "MOVE $WORK/vds $WORK/newroot/host"
+
+echo "== 6. mkinitcpio =="
+run_in "$WORK/efivars" ntfs mkd-ntfs-att.log \
+    sh -c '. "$1"; run_hook' sh "$REPO_ROOT/distros/mkinitcpio/initcpio/hooks/mwboot"
+attach_assert "$WORK/logs/mkd-ntfs-att.log" raw \
+    "$WORK/vds/Ubuntu2204/Ubuntu-22.04.2-L3.vhdx" \
+    "9be5a3cb-d2a6-4f54-bfeb-c1bd3d0497c6"
+ntfs_assert "$WORK/logs/mkd-ntfs-att.log"
+
+run_in "$WORK/efivars2" exfat mkd-vhd-att.log \
+    sh -c '. "$1"; run_hook' sh "$REPO_ROOT/distros/mkinitcpio/initcpio/hooks/mwboot"
+attach_assert "$WORK/logs/mkd-vhd-att.log" vpc \
+    "$WORK/vds/A/win.vhd" "11111111-2222-3333-4444-555555555555"
+generic_mount_assert "$WORK/logs/mkd-vhd-att.log"
+
+run_in "$WORK/efivars" ntfs mkd-late.log \
+    sh -c '. "$1"; run_latehook' sh "$REPO_ROOT/distros/mkinitcpio/initcpio/hooks/mwboot"
+chk "run_latehook 搬移 /host" "$WORK/logs/mkd-late.log" "MOVE $WORK/vds $WORK/newroot/host"
+
+run_in "$WORK/efivars" ntfs mkd-cleanup.log \
+    sh -c '. "$1"; run_cleanuphook' sh "$REPO_ROOT/distros/mkinitcpio/initcpio/hooks/mwboot"
+chk "run_cleanuphook 断 nbd" "$WORK/logs/mkd-cleanup.log" "QEMUNBD[--disconnect $WORK/nbd0]"
+chk "run_cleanuphook 卸载 /host" "$WORK/logs/mkd-cleanup.log" "UMOUNT[$WORK/newroot/host]"
+
+echo
+echo "== 结果：ok=$PASS fail=$FAIL 语法失败=$SYNTAX_FAIL =="
+if [ "$FAIL" -eq 0 ] && [ "$SYNTAX_FAIL" -eq 0 ]; then
+    echo "PASS"
+    exit 0
+fi
+echo "SMOKE FAILED（详见上方 FAIL 行；各运行日志在 $WORK/logs，退出后自动清理）"
+exit 1
