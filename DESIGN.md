@@ -35,16 +35,11 @@ ROOT_STORAGE_DAEMONS 约定以 `@argv[0]` 裸名调用（关机 kill 波豁免�
 ## 1. 文档说明
 
 - 云固件在预启动阶段把镜像文件（VHD/VHDX/RAW）虚拟为磁盘引导 OS；OS 启动后由 OS 端组件在运行时
-  重建虚拟盘。固件与 OS 之间的契约分两代：v1 为 EFI 运行时变量 `MwVDInfo`，v2 为 ACPI 表 / 0x7E00
-  Blob（权威规范见 `mw-docs/specs/COMMUNICATION_V2_SPEC.md`）。
-- **本仓库只负责 v1 契约的 Linux OS 端实现**：在镜像内 initramfs 里解析变量、挂载宿主分区、用
-  `qemu-nbd` 把镜像重新虚拟成块设备，交给各体系的既有 root 挂载流程。v2 契约的 OS 端由
-  `mwvd-ko` 内核模块承担（纯固件载荷模式），本仓库不涉及。
-- 三套脚本（dracut / initramfs-tools / mkinitcpio）共用同一份流程与解析逻辑，差异只在各自的
-  钩子机制与文件落点（第 4 章）。
+  重建虚拟盘。固件与 OS 之间的契约分两代：v1 为 EFI 运行时变量 `MwVDInfo`，v2 为 ACPI 表 / 0x7E00 Blob（权威规范见 `mw-docs/specs/COMMUNICATION_V2_SPEC.md`）。
+- **本仓库只负责 v1 契约的 Linux OS 端实现**：在镜像内 initramfs 里解析变量、挂载宿主分区、用 `qemu-nbd` 把镜像重新虚拟成块设备，交给各体系的既有 root 挂载流程。v2 契约的 OS 端由 `mwvd-ko` 内核模块承担（纯固件载荷模式），本仓库不涉及。
+- 三套脚本（dracut / initramfs-tools / mkinitcpio）共用同一份流程与解析逻辑，差异只在各自的钩子机制与文件落点（第 4 章）。
 - 固件端 v1 写端路径：`MultiwarePkg/Library/MwBootLib/VDInfo.c` 的 `MwSetEfiVarVdInfo()`；
-  协议版本选择 `MwCfgSelectProtocolVersion()`。除非另有说明，本文对固件行为的描述均以这两处
-  代码为准。
+  协议版本选择 `MwCfgSelectProtocolVersion()`。除非另有说明，本文对固件行为的描述均以这两处代码为准。
 
 ## 2. 背景：两阶段启动与 v1 契约
 

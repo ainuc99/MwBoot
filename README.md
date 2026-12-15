@@ -16,9 +16,6 @@ Multiware boot support files for Linux —— **云固件 v1 通信契约的 OS 
 
 契约格式、可信环境、钩子时序与设计决策见 **[DESIGN.md](DESIGN.md)**（唯一权威）。
 
-> v2 契约（ACPI `MWCF` / 0x7E00 Blob）的 OS 端由 `mwvd-ko` 内核模块承担（纯固件载荷
-> 模式），与本仓库无关——v1 路径固件不发布 ACPI 载荷，只能走用户空间方案。
-
 ## 目录
 
 ```
@@ -103,5 +100,4 @@ mkinitcpio -P
 Test/mwboot-smoke/run-smoke.sh
 ```
 
-执行语法门禁（dash / busybox ash / bash `-n`）+ 三体系挂接/搬移/清理链路沙箱冒烟
-（DESIGN.md §7）。真机测试矩阵见 DESIGN.md §6.3。
+执行语法门禁（dash / busybox ash / bash `-n`）+ 三体系挂接/搬移/清理链路沙箱冒烟（DESIGN.md §7）。真机测试矩阵见 DESIGN.md §6.4。
