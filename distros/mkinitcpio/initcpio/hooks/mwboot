@@ -1,8 +1,8 @@
 #!/usr/bin/ash
 # mkinitcpio 钩子：云固件 v1 契约解析与 qemu-nbd 挂接（DESIGN.md 第 3/4 章）。
 # 安装到 /usr/lib/initcpio/hooks/mwboot；打包见 install/mwboot。
-#   run_hook        root 挂载前挂接虚拟盘（STEP 0~4）
-#   run_latehook    root 挂载后把宿主分区搬进 /new_root/host（STEP 6）
+#   run_hook        root 挂载前挂接虚拟盘（STEP 0~4），并生成 systemd host.mount 单元
+#   run_latehook    root 挂载后把宿主分区搬进 /new_root/host，并安装 host.mount 单元（STEP 6）
 #   run_cleanuphook 关机/重启清理（§5.8）
 
 # 环境路径（缺省 = 生产路径；沙箱/调试用 MW_* 覆盖，DESIGN.md §5.9）
@@ -10,6 +10,8 @@ mwboot_env() {
     EFIVARS_DIR="${MW_EFIVARS_DIR:-/sys/firmware/efi/efivars}"
     VD_MNT="${MW_VD_MNT:-/run/initramfs/vds}"
     NBD_DEV="${MW_NBD_DEV:-/dev/nbd0}"
+    ALIAS_DIR="${MW_ALIAS_DIR:-/sbin}"
+    STATE_DIR="${MW_STATE_DIR:-/run}"
     MW_VDINFO_VAR="$EFIVARS_DIR/MwVDInfo-d5b8d8f4-3ff0-4b43-81d5-4af802412a84"
 }
 
@@ -21,6 +23,43 @@ mwboot_probe() {
     fi
     [ -e "$MW_VDINFO_VAR" ] || return 1
     return 0
+}
+
+# systemd 关机豁免软链：以裸名 @<cmd> 调用时进程 argv[0] 以 @ 开头，
+# root 存储守护进程因此免于 systemd-shutdown 的 SIGTERM/SIGKILL 波（DESIGN.md §5.8）
+mwboot_alias() { # mwboot_alias <cmd>
+    ln -sfn "$(command -v "$1" 2>/dev/null)" "$ALIAS_DIR/@$1" 2>/dev/null || true
+}
+
+# 生成 systemd host.mount 单元（供 latehook 搬进真实根 /run/systemd/system，DESIGN.md §5.8）
+mwboot_write_host_unit() { # mwboot_write_host_unit <HOSTDEV>
+    {
+        echo "[Unit]"
+        echo "Description=Multiware host partition ($1)"
+        echo "Conflicts=umount.target"
+        echo
+        echo "[Mount]"
+        echo "What=$1"
+        echo "Where=/host"
+    } > "$STATE_DIR"/mwboot-host.mount
+}
+
+# 把状态文件中的 host.mount 单元搬进真实根的 systemd 单元目录（两态探测）
+mwboot_install_host_unit() { # mwboot_install_host_unit <ROOT_MNT>
+    UNIT_SRC=""
+    for cand in "$STATE_DIR"/mwboot-host.mount "$1"/run/mwboot-host.mount; do
+        if [ -e "$cand" ]; then
+            UNIT_SRC="$cand"
+            break
+        fi
+    done
+    if [ -n "$UNIT_SRC" ]; then
+        mkdir -p "$1"/run/systemd/system
+        if cp "$UNIT_SRC" "$1"/run/systemd/system/host.mount 2>/dev/null; then
+            echo "mwboot: host.mount unit installed for systemd"
+        fi
+        rm -f "$UNIT_SRC"
+    fi
 }
 
 run_hook() {
@@ -64,9 +103,11 @@ run_hook() {
         ntfs|ntfs3)
             modprobe ntfs3 2>/dev/null || true
             if ! mount -t ntfs3 -o rw "$HOSTDEV" "$VD_MNT" 2>/dev/null; then
+                # ntfs-3g 以 @argv[0] 调用：systemd 关机豁免（DESIGN.md §5.8）
                 echo "mwboot: ntfs3 mount failed, fall back to ntfs-3g"
                 modprobe fuse 2>/dev/null || true
-                ntfs-3g -o rw,force "$HOSTDEV" "$VD_MNT" || { echo "mwboot: ntfs-3g mount failed"; return 0; }
+                mwboot_alias ntfs-3g
+                @ntfs-3g -o rw,force "$HOSTDEV" "$VD_MNT" || { echo "mwboot: ntfs-3g mount failed"; return 0; }
             fi
             ;;
         *)
@@ -74,6 +115,9 @@ run_hook() {
             ;;
     esac
     echo "mwboot: host mounted at $VD_MNT (${HOST_FSTYPE})"
+
+    # 生成 systemd host.mount 单元（供 run_latehook 搬进真实根）
+    mwboot_write_host_unit "$HOSTDEV"
 
     # STEP 4 nbd 挂接（DESIGN.md §5.4）
     QFMT="$MW_VDTYPE"
@@ -90,10 +134,15 @@ run_hook() {
     done
     [ -e "$NBD_DEV" ] || { echo "mwboot: $NBD_DEV unavailable after modprobe nbd"; return 0; }
 
-    if ! qemu-nbd --fork --connect="$NBD_DEV" --format="$QFMT" "$VD_MNT$MW_VDISK"; then
+    # qemu-nbd 以 @argv[0] 裸名调用（软链 @qemu-nbd）：systemd 关机 SIGTERM/SIGKILL 波豁免
+    #（root 且 argv[0] 以 @ 开头的进程不杀，root 存储守护进程官方约定，DESIGN.md §5.8），
+    # 否则 nbd 服务会在 umount 前被杀、根文件系统收尾写丢失。ntfs-3g 以 @ntfs-3g 一并豁免。
+    mwboot_alias qemu-nbd
+
+    if ! @qemu-nbd --fork --connect="$NBD_DEV" --format="$QFMT" "$VD_MNT$MW_VDISK"; then
         if [ "$QFMT" != "auto" ]; then
             echo "mwboot: connect with --format=$QFMT failed, retry auto"
-            qemu-nbd --fork --connect="$NBD_DEV" --format=auto "$VD_MNT$MW_VDISK" || { echo "mwboot: qemu-nbd auto connect failed"; return 0; }
+            @qemu-nbd --fork --connect="$NBD_DEV" --format=auto "$VD_MNT$MW_VDISK" || { echo "mwboot: qemu-nbd auto connect failed"; return 0; }
         else
             echo "mwboot: qemu-nbd connect failed for $VD_MNT$MW_VDISK"; return 0
         fi
@@ -110,7 +159,7 @@ run_hook() {
 }
 
 run_latehook() {
-    # root 已挂载：宿主分区搬进真实根 /host（DESIGN.md §5.7）
+    # root 已挂载：宿主分区搬进真实根 /host，并安装 systemd host.mount 单元（DESIGN.md §5.7/5.8）
     mwboot_env
     ROOT_MNT="${MW_ROOT_MNT:-${NEWROOT:-/new_root}}"
     [ -e "$MW_VDINFO_VAR" ] || return 0
@@ -121,6 +170,7 @@ run_latehook() {
     else
         echo "mwboot: host move failed (stays at $VD_MNT)"
     fi
+    mwboot_install_host_unit "$ROOT_MNT"
     return 0
 }
 
