@@ -32,6 +32,18 @@ DESIGN.md                      设计说明书（唯一权威）
 
 ## 安装（在镜像内 guest 系统执行一次）
 
+### 一键安装（推荐）
+
+```sh
+sudo ./setup.sh             # 自动判断体系 → 装依赖 → 装脚本 → 重建 initramfs
+sudo ./setup.sh --dry-run   # 只打印将执行的步骤（无需 root）
+```
+
+`setup.sh` 自动识别 mkinitcpio / initramfs-tools / dracut，非交互安装依赖包
+（qemu-utils/qemu-img/qemu-tools、ntfs-3g），幂等落位脚本并重建 initramfs。
+
+### 手动安装（对照）
+
 ### dracut
 
 ```sh
@@ -44,6 +56,7 @@ dracut -f
 
 ```sh
 cp distros/initramfs-tools/hooks/mwboot /etc/initramfs-tools/hooks/
+cp distros/initramfs-tools/shutdown /usr/share/mwboot/shutdown   # exitrd 关机收尾入口
 cat distros/initramfs-tools/modules >> /etc/initramfs-tools/modules
 cp distros/initramfs-tools/scripts/local-top/mwboot \
    /etc/initramfs-tools/scripts/local-top/
@@ -69,6 +82,20 @@ mkinitcpio -P
 - `util-linux`（`blkid`/`mount`/`mountpoint`）或 busybox 等价命令。
 
 构建期缺 `qemu-nbd` 时三体系**自动跳过打包**（仅提示），不影响普通 initramfs 重建。
+
+## systemd 关机/重启收尾
+
+- `qemu-nbd`（根文件系统载体进程）与 `ntfs-3g`（宿主 NTFS 回退挂载）以 **`@argv[0]` 裸名**
+  调用：systemd-shutdown 关机时向除「root 且 argv[0] 以 `@` 开头」以外的进程广播
+  SIGTERM/SIGKILL（root 存储守护进程官方约定），先杀后卸载的顺序下只有豁免的服务能活到
+  卸载完成，根收尾写才不丢。
+- 三体系都会把 `host.mount` 单元（`Conflicts=umount.target`）装进真实根
+  `/run/systemd/system/`，systemd 有序关机即卸载宿主分区。
+- initramfs-tools 体系提供 exitrd `/shutdown`（镜像根）：关机最后阶段系统跳回 initramfs，
+  断 nbd → sync → 执行最终动作。
+- **豁免生效以实测为准**（未实测不声称已生效）：验收判据见 DESIGN.md §5.8（无
+  `@qemu-nbd/@ntfs-3g` 被杀日志、`All filesystems unmounted.`、exitrd 标记、重启后镜像内
+  文件系统干净）。
 
 ## 验证
 

@@ -1,6 +1,6 @@
 # MwBoot 设计说明书：云固件 v1 契约的用户空间实现（三种 initramfs 脚本体系）
 
-> **版本**: v1.0  
+> **版本**: v1.1  
 > **日期**: 2026-12-15  
 > **作者**: 陆伟峰 (wave.lu@gmail.com)  
 > **适用范围**: 本仓库 `MwBoot`（`github.com/ainuc99/MwBoot`）——面向 Linux 镜像的 initramfs
@@ -10,6 +10,11 @@
 > **文档定位**: 设计说明书（How）——说明两阶段启动背景、v1 契约格式、三体系钩子时序、统一
 > 实现约定与部署/验证方法；事实口径以固件端代码与 `mw-docs` 文档库为准，本文只引用不复制。  
 > **文档状态**: 定稿（伴随三体系脚本落地）。
+
+**v1.1 修订说明（2026-12-15）**：补齐 systemd 关机/重启时序设计与实现——qemu-nbd/ntfs-3g 按
+ROOT_STORAGE_DAEMONS 约定以 `@argv[0]` 裸名调用（关机 kill 波豁免）；三体系向真实根
+`/run/systemd/system` 安装 `host.mount` 单元；initramfs-tools 增加 exitrd 关机重入入口
+（镜像根 `/shutdown`）；新增仓库根 `setup.sh` 无人值守安装脚本。§5.8/§5.9、§6~§8 相应修订。
 
 ## 目录
 
@@ -117,6 +122,8 @@ MwBoot.efi(加载器) → MW.efi(主程序)               Linux 镜像 initramfs
 | `MW_VD_MNT` | `/run/initramfs/vds` | 宿主分区挂载点（initramfs 内） |
 | `MW_NBD_DEV` | `/dev/nbd0` | nbd 设备节点 |
 | `MW_ROOT_MNT` | 各体系不同（见第 4 章） | 真实根挂载点（用于搬移目标 `/host`） |
+| `MW_ALIAS_DIR` | `/sbin` | `@qemu-nbd`/`@ntfs-3g` 豁免软链目录（须在 PATH 中） |
+| `MW_STATE_DIR` | `/run` | 阶段间状态文件目录（`mwboot-host.mount` 单元） |
 
 ## 4. 三体系钩子时序与文件落点
 
@@ -193,13 +200,14 @@ done
 | `vhdx` | `vhdx` |
 | 其他/空 | 先按 `raw` 尝试，失败回退 `--format=auto` 复测 |
 
-连接命令（现代 qemu 命名）：
+连接命令（现代 qemu 命名；`@argv[0]` 豁免见 §5.8）：
 
 ```sh
 modprobe nbd max_part=16 2>/dev/null || true
 # 等 $MW_NBD_DEV 出现（10 次×1s）
-qemu-nbd --fork --connect="$MW_NBD_DEV" --format="$QFMT" "$VD_MNT$MW_VDISK"
-# 失败且非 auto 时：qemu-nbd --fork --connect=... --format=auto ... 再试一次
+ln -sfn "$(command -v qemu-nbd)" "$MW_ALIAS_DIR/@qemu-nbd"   # systemd 关机 kill 豁免软链
+@qemu-nbd --fork --connect="$MW_NBD_DEV" --format="$QFMT" "$VD_MNT$MW_VDISK"
+# 失败且非 auto 时：@qemu-nbd --fork --connect=... --format=auto ... 再试一次
 # 等任一分区 ${MW_NBD_DEV}p1 可见（30 次×1s；超时不阻断，superfloppy 镜像可直接用 nbd0）
 ```
 
@@ -227,34 +235,96 @@ root 挂好后把宿主分区 `mount --move "$VD_MNT" "$ROOT_MNT/host"`：运行
 - initramfs-tools：local-bottom 脚本（`$rootmnt` 有效）；
 - mkinitcpio：run_latehook（root 已挂到 `/new_root`）。
 
-### 5.8 关机/重启清理（三体系能力差异，如实收尾）
+### 5.8 关机/重启时序与 systemd 收尾（三体系按真实能力收尾）
+
+**systemd 关机顺序（事实，来源 systemd≥263 `src/shutdown/shutdown.c` / `src/shared/killall.c`，
+`src/basic/…`；引用只作设计依据）**：
+
+1. `broadcast_signal(SIGTERM, wait=true, send_sighup=true, timeout)` —— 向全部进程广播
+   TERM+（有控制台者）HUP 并等待退出；
+2. `broadcast_signal(SIGKILL, wait=true, …)` —— 对**未豁免**的剩余进程广播 KILL 并等待；
+3. `umount_all()` 循环（按 `/proc/self/mountinfo` **逆序**卸载——`/host` 这类子挂载先于根；
+   最后轮用 MNT_DETACH 兜底）→ swap/loop/MD/DM 摘除；
+4. 执行 `/usr/lib/systemd/system-shutdown/` 目录；
+5. **exitrd 重入**：`/run/initramfs/shutdown` 可执行时 `switch_root` 到 initramfs 并
+   `execv("/shutdown", [$verb])`，`$verb ∈ poweroff|reboot|halt|kexec`；
+6. 最终 sync → `reboot(2)` 系统调用。
+
+**kill 波豁免（`ignore_proc()`）**：PID 1、内核线程、`user.survive_final_kill_signal`
+xattr 标记 cgroup（systemd v255+ 可用 `SurviveFinalKillSignal=yes` 单元项取得）以及
+**root 且 `argv[0]` 以 `@` 开头**的进程（root 存储守护进程官方约定，见
+`systemd.io/ROOT_STORAGE_DAEMONS`）不被杀。该豁免专为 **initrd 起源**的守护进程设计
+（进程根不在真实根文件系统即可，否则会阻止根的干净卸载）。
+
+**本仓库的应对**：
+
+- `qemu-nbd` 服务进程承载**根文件系统**本体；`ntfs-3g`（FUSE 回退路径）承载镜像文件的读取
+  通道。两者必须以 `@argv[0]` 裸名调用（`@qemu-nbd` / `@ntfs-3g` 软链 + 裸名执行；dash/
+  busybox ash/bash 经 PATH 查找时均原样传 `argv[0] = "@name"`，已用 strace 实证），否则
+  服务在卸载前被杀，根收尾写丢失。**只豁免 qemu-nbd 不豁免 ntfs-3g 是无效的**（FUSE 通道先
+  断，后面一切都保不住）——历史测试"看不到豁免效果"与此吻合。
+- 三体系都向真实根安装 `host.mount` 单元（`What=$HOSTDEV`、`Where=/host`、
+  `Conflicts=umount.target`，由挂接阶段生成状态文件、搬移阶段放入
+  `$ROOT_MNT/run/systemd/system/`）：systemd 在有序关机阶段即尝试卸载宿主分区，且可被
+  服务经 `RequiresMountsFor` 引用做依赖排序。
+- **关机清理（按体系）**：
 
 | 体系 | 机制 | 清理内容 |
 |------|------|----------|
-| dracut | `need_shutdown` 门控（仅云固件启动时由 parse 钩子输出）+ `shutdown 80` 钩子 | `umount /oldroot/host` → `qemu-nbd --disconnect` → `umount efivarfs` |
-| initramfs-tools | 0.142+ 的 init 无关机重入（源码核实：init 只有 init-top/init-premount/init-bottom 三个阶段） | 不写关机脚本：`/host` 已并入真实根挂载树，qemu-nbd 进程由 systemd-shutdown 的 kill-all 终结、末段统一 umount |
+| dracut | `need_shutdown` 门控 + `shutdown 80` 钩子（dracut 原生 exitrd） | `umount /oldroot/host` → `qemu-nbd --disconnect` → `umount efivarfs`；随后 dracut 执行最终动作 |
+| initramfs-tools | 本仓库提供 exitrd：镜像根 `/shutdown`（hook 拷入；initramfs-tools 的 /init 经 0.151 源码核实**无关机逻辑**） | 进入时 umount_all 已完成：断 nbd → sync → busybox `reboot -f`/`poweroff -f` 执行最终动作；豁免失效时仍兜底掉电不死机 |
 | mkinitcpio | `run_cleanuphook()`（initramfs 关机重入） | `umount /new_root/host` → `qemu-nbd --disconnect` → `umount efivarfs` |
 
-对 initramfs-tools，`qemu-nbd` 服务进程死于关机收尾、nbd 连接随之断开，不会阻止关机；
-代价是宿主 NTFS 可能以“未干净卸载”状态落地（8.4）。
+**「@ 豁免生效」的实测判据（缺一不可，QEMU 串口/控制台即可观察）**：
+
+1. systemd-shutdown 广播日志中**不出现** `Sending SIGKILL to PID … (@qemu-nbd)`
+   / `(@ntfs-3g)`（豁免的进程不被打）；
+2. 出现 `All filesystems unmounted.` 而非 `Not all file systems unmounted, N left.`
+   （卸载干净、无 busy 残留）；
+3. exitrd/关机钩子打印 `mwboot: shutdown(verb=…) entered` 与 `… disconnected`；
+4. 重启后镜像内文件系统干净：ext4 无 journal 重放（`e2fsck -fn` 干净、`dmesg` 无
+   `recovery complete`），NTFS 无脏位（`ntfsfix -n` / `fsutil dirty query` 干净）。
+
+静态与沙箱只能证明参数形态正确（冒烟断言 `@` 路径调用、单元内容、exitrd 内容），
+**豁免是否生效必须以第 1~4 条实测为准**，未实测不得声称"已生效"。
 
 ### 5.9 环境变量覆盖点
 
-5.3~5.8 涉及的路径全部经 `MW_EFIVARS_DIR / MW_VD_MNT / MW_NBD_DEV / MW_ROOT_MNT` 间接化
-（缺省值即生产路径），既保留真机行为不变，又让沙箱冒烟测试无需 root、无需 chroot 即可运行
-（7.2）。生产环境无需设置任何变量。
+5.3~5.8 涉及的路径全部经 `MW_EFIVARS_DIR / MW_VD_MNT / MW_NBD_DEV / MW_ROOT_MNT /
+MW_ALIAS_DIR / MW_STATE_DIR` 间接化（缺省值即生产路径），既保留真机行为不变，又让沙箱冒烟
+测试无需 root、无需 chroot 即可运行（7.2）。生产环境无需设置任何变量。
 
 ## 6. 部署方法
 
-### 6.1 安装落点（镜像内 guest 系统）
+### 6.1 一键安装（推荐：仓库根 `setup.sh`）
+
+```sh
+sudo ./setup.sh             # 自动判断体系 → 装依赖 → 装脚本 → 重建 initramfs
+sudo ./setup.sh --dry-run   # 只打印将执行的步骤（不落盘、不装包、无需 root）
+```
+
+- **体系判断**：`mkinitcpio`（有 `mkinitcpio` 且存在 `/etc/mkinitcpio.conf`）→
+  `initramfs-tools`（有 `update-initramfs`）→ `dracut`（有 `dracut`）；可被
+  `MW_INITRAMFS_SYSTEM` 环境变量强制指定（测试用）；
+- **依赖安装**：缺 `qemu-nbd` 时装 `qemu-utils`（apt）/`qemu-img`（dnf/yum/pacman）/
+  `qemu-tools`（zypper），缺 `ntfs-3g` 时同名安装；全部非交互（`-y`/`--noconfirm`/
+  `--non-interactive`）；无包管理器时报错并给出包名，绝不进入交互；
+- **脚本安装**：按表 6.2 落位，幂等（initramfs-tools 的 modules 文件按
+  `nbd max_part=16` 行判重；mkinitcpio 的 HOOKS 自动注入 `mwboot`（旧名 `mwvd` 归并、
+  置于 `shutdown` 之前）；exitrd 脚本固定装到 `/usr/share/mwboot/shutdown` 供 hook 引用）；
+- **重建与自检**：`mkinitcpio -P` / `update-initramfs -u` / `dracut -f`，随后按
+  `lsinitcpio`/`lsinitramfs`/`dracut --list-modules` 机会性核验 `qemu-nbd`/模块入镜像，
+  无法核验只提示不失败。
+
+### 6.2 安装落点（镜像内 guest 系统，手动安装对照）
 
 | 体系 | 本仓库文件 | 安装到 | 重建命令 |
 |------|-----------|--------|----------|
 | dracut（RHEL/Fedora/SUSE 等） | `distros/dracut/90mwboot/{module-setup.sh,parse-mwboot.sh,mwboot-pre-mount.sh,mwboot-move-host.sh,mwboot-shutdown.sh}`、`distros/dracut/mwboot.conf` | `/usr/lib/dracut/modules.d/90mwboot/`、`/etc/dracut.conf.d/mwboot.conf` | `dracut -f` |
-| initramfs-tools（Debian/Ubuntu） | `distros/initramfs-tools/{hooks/mwboot,modules}`、`distros/initramfs-tools/scripts/{local-top,local-bottom}/mwboot` | `/etc/initramfs-tools/hooks/mwboot`、`/etc/initramfs-tools/modules`（追加内容）、`/etc/initramfs-tools/scripts/{local-top,local-bottom}/mwboot` | `update-initramfs -u` |
-| mkinitcpio（Arch 等） | `distros/mkinitcpio/initcpio/{hooks,install}/mwboot`、`distros/mkinitcpio/mkinitcpio.conf`（参考） | `/usr/lib/initcpio/hooks/mwboot`、`/usr/lib/initcpio/install/mwboot`；`mkinitcpio.conf` 的 `HOOKS` 参考本仓库示例 | `mkinitcpio -P` |
+| initramfs-tools（Debian/Ubuntu） | `distros/initramfs-tools/{hooks/mwboot,modules,shutdown}`、`distros/initramfs-tools/scripts/{local-top,local-bottom}/mwboot` | `/etc/initramfs-tools/hooks/mwboot`、`/etc/initramfs-tools/modules`（追加内容）、`/etc/initramfs-tools/scripts/{local-top,local-bottom}/mwboot`、`/usr/share/mwboot/shutdown`（exitrd，经 hook 拷入镜像根 `/shutdown`） | `update-initramfs -u` |
+| mkinitcpio（Arch 等） | `distros/mkinitcpio/initcpio/{hooks,install}/mwboot`、`distros/mkinitcpio/mkinitcpio.conf`（参考） | `/usr/lib/initcpio/hooks/mwboot`、`/usr/lib/initcpio/install/mwboot`；`mkinitcpio.conf` 的 `HOOKS` 由 setup.sh 自动注入 | `mkinitcpio -P` |
 
-### 6.2 依赖（镜像内 guest 侧）
+### 6.3 依赖（镜像内 guest 侧）
 
 - `qemu-utils`（提供 `qemu-nbd`，要求支持 `--fork`/`--connect`/`--disconnect`，qemu ≥ 2.12；
   实际上 v1 年代镜像（Ubuntu 22.04 等）的 qemu 6.x 满足）
@@ -263,11 +333,13 @@ root 挂好后把宿主分区 `mount --move "$VD_MNT" "$ROOT_MNT/host"`：运行
 - 构建期缺 `qemu-nbd` 时三体系均**跳过打包并提示**（`check()` 返 255 / hook 提前退出 /
   `install` 提前返回），不阻断非云固件环境的正常 initramfs 重建。
 
-### 6.3 首次部署验证点（真机矩阵预留）
+### 6.4 首次部署验证点（真机矩阵预留）
 
-镜像内重建 initramfs 后，经云固件（`minbuild < 26010` 条目，确保走 v1）启动，依次核对：
-串口/屏幕日志出现宿主分区挂载与 nbd 连接日志 → `/boot` 内 root= 解析成功 → `/host` 可见载体
-分区 → 重启/关机走到各体系对应清理分支、无挂起。
+镜像内执行 `setup.sh`（或手动按 6.2 安装）并重建 initramfs 后，经云固件
+（`minbuild < 26010` 条目，确保走 v1）启动，依次核对：串口/屏幕日志出现宿主分区挂载与 nbd
+连接日志 → root= 解析成功 → `/host` 可见载体分区、`/run/systemd/system/host.mount` 存在 →
+**关机/重启验收按 §5.8「@ 豁免生效判据」第 1~4 条逐项核对**（本仓库静态/沙箱验证不覆盖这一
+部分，必须实测）。
 
 ## 7. 验证方法
 
@@ -287,13 +359,19 @@ PATH 前置命令替身（mount/blkid/modprobe/qemu-nbd/ntfs-3g/sleep/mountpoint
 
 - 断言点：efivarfs 幂等挂载、4 字节头剥离后的 `partguid=` 小写命中 blkid、`vdisk=` 反斜杠
   转斜杠后的路径出现在 qemu-nbd 参数中、`ntfs→ntfs3 失败→ntfs-3g` 回退链被执行、
-  `vhd→vpc` 格式映射、nbd 设备与分区有界等待命中、`mount --move` 目标为 `<root>/host`、
-  关机脚本执行 `--disconnect` 与卸载。
-- `parse-mwboot.sh` 单独断言：有变量时 stdout 恰好输出 `need_shutdown`，无变量时零输出。
+  `vhd→vpc` 格式映射、nbd 设备与分区有界等待命中、`qemu-nbd/ntfs-3g 经 @ 别名路径调用`
+  （dash/busybox ash/bash 对 ELF 原样传 `argv[0]="@name"` 已用 strace 实证）、
+  `mount --move` 目标为 `<root>/host`、`host.mount` 单元（`What/Where/Conflicts`）生成与
+  入位 `<root>/run/systemd/system/`、关机脚本执行 `--disconnect` 与卸载、
+  exitrd `/shutdown` 内容（断 nbd + verb 标记 + 最终动作）。
+- `parse-mwboot.sh` 单独断言：有变量时 stdout 恰好输出 `need_shutdown`，无变量时零输出；
+  `setup.sh` 单独断言：`dash -n` 语法门禁 + 三体系 `--dry-run`（无需 root）选择动作关键字。
 
 ### 7.3 后续真机测试
 
-接入矩阵见 6.3；在云固件 QEMU 环境（`run_qemu.sh`）先跑通后再上物理机。
+接入矩阵见 6.4；在云固件 QEMU 环境（`run_qemu.sh`）先跑通后再上物理机。验收清单以
+§5.8「@ 豁免生效判据」为准：无 `@qemu-nbd/@ntfs-3g` 被 SIGKILL 日志、`All filesystems
+unmounted.`、exitrd 标记出现、镜像内文件系统重启后干净。
 
 ## 8. 已知限制与风险
 
@@ -307,8 +385,10 @@ PATH 前置命令替身（mount/blkid/modprobe/qemu-nbd/ntfs-3g/sleep/mountpoint
 4. **宿主分区 rw 挂载**：引导期与运行期（`/host`）宿主分区保持可写，理论上与固件侧写路径
    存在并发窗口；v1 章程沿用历史行为（rw + force），未变更。NTFS 经 ntfs-3g 或 ntfs3 均无
    日志，异常掉电会留脏（需修复时用 `ntfsfix`）。
-5. **initramfs-tools 关机无重入**：本体系不提供 nbd 断开时机，依赖 systemd-shutdown 杀死
-   `qemu-nbd` 服务进程；与 dracut/mkinitcpio 的“先断 nbd 再卸载”顺序不等价，属体系能力边界。
+5. **systemd 关机豁免边界**：`@argv[0]` 豁免是 systemd（systemd-shutdown）机制，sysvinit
+   等传统 init 的 `killall5` 不识别；豁免失效（如未来 systemd 收紧审计）时降级为
+   "umount 前服务被杀"——exitrd 兜底仍保证不掉电不死机，但文件系统可能留脏（代价同第 4 条）。
+   豁免的**生效与否必须实测**（§5.8 判据），本文不预设"已生效"。
 6. **`max_part=16` 上限**：镜像分区数 ≤ 16（大于此数的 GPT 布局未被 v1 环境实测过）。
 7. **单镜像契约**：v1 不支持 attach 附加盘；多镜像切换靠固件菜单，不在本仓库范围。
 8. **qemu-nbd 版本**：要求支持 `--fork/--connect/--disconnect`（qemu ≥ 2.12，2018 年发布，
@@ -318,4 +398,5 @@ PATH 前置命令替身（mount/blkid/modprobe/qemu-nbd/ntfs-3g/sleep/mountpoint
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| v1.1 | 2026-12-15 | systemd 关机时序补全：@argv[0] kill 豁免（qemu-nbd/ntfs-3g）、host.mount 单元、initramfs-tools exitrd `/shutdown`、setup.sh 一键安装；豁免生效实测判据（§5.8） |
 | v1.0 | 2026-12-15 | 首版：v1 契约解析与三体系（dracut/initramfs-tools/mkinitcpio）qemu-nbd 用户空间方案定稿，伴随脚本与沙箱冒烟落地 |
