@@ -1,0 +1,31 @@
+#!/bin/sh
+# initramfs-tools 关机重入入口（systemd exitrd，镜像根的 /shutdown；DESIGN.md §5.8）。
+# systemd-shutdown 完成 kill/umount 后跳回 initramfs 执行本脚本，$1 = poweroff|reboot|halt|kexec。
+# qemu-nbd 与 ntfs-3g 因 @argv[0] 豁免（root 存储守护进程约定）存活到本阶段：
+# 正常情况下 umount_all 已按 mountinfo 逆序（先 /host 后根）卸载干净，本脚本只需断 nbd、
+# 同步并执行最终动作。若豁免未生效（服务提前被杀），此兜底仍保证不掉电死机。
+
+verb="${1:-poweroff}"
+echo "mwboot: shutdown(verb=$verb) entered"
+
+# 兜底摘除（正常轮次已干净卸载）
+umount -l /sys/firmware/efi/efivars 2>/dev/null
+
+if command -v qemu-nbd >/dev/null 2>&1; then
+    qemu-nbd --disconnect "${MW_NBD_DEV:-/dev/nbd0}" 2>/dev/null || true
+fi
+
+sync
+
+case "$verb" in
+    reboot)   reboot  -f ;;   # busybox applet：直接系统调用
+    poweroff) poweroff -f ;;
+    halt)     halt    -f ;;
+    kexec)    kexec -e 2>/dev/null || reboot -f ;;
+    *)        poweroff -f ;;
+esac
+
+# 到达此处说明最终动作执行失败：兜底再试 halt，避免挂死
+echo "mwboot: final action '$verb' failed, retry halt -f" >&2
+halt -f
+exit 0

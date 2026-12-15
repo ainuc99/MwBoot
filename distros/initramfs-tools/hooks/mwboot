@@ -42,3 +42,13 @@ fi
 for m in nbd fuse ntfs3 exfat efivarfs; do
         manual_add_modules "$m" || true
 done
+
+# systemd exitrd 关机重入入口：拷入镜像根 /shutdown（DESIGN.md §5.8）。
+# 由 setup.sh 安装到 /usr/share/mwboot/shutdown（手动安装本 hook 时缺失则跳过，不影响启动）
+MWBOOT_SHUTDOWN="/usr/share/mwboot/shutdown"
+if [ -e "$MWBOOT_SHUTDOWN" ]; then
+        cp -a "$MWBOOT_SHUTDOWN" ./shutdown
+        chmod 0755 ./shutdown
+else
+        echo "mwboot: $MWBOOT_SHUTDOWN not found, skip exitrd shutdown support"
+fi

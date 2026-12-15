@@ -1,7 +1,8 @@
 #!/bin/sh -e
-# local-bottom：把 initramfs 内挂载的宿主分区搬进真实根 /host（DESIGN.md §5.7）。
+# local-bottom：把 initramfs 内挂载的宿主分区搬进真实根 /host（DESIGN.md §5.7），
+# 并把 local-top 阶段生成的 systemd host.mount 单元放进真实根 /run/systemd/system。
+# 关机收尾由 systemd exitrd（本仓库镜像根 /shutdown）完成，见 DESIGN.md §5.8。
 # 安装到 /etc/initramfs-tools/scripts/local-bottom/mwboot。
-# initramfs-tools 无关机重入机制（DESIGN.md §5.8），关机收尾交由 systemd-shutdown。
 
 PREREQ=""
 
@@ -30,5 +31,21 @@ if mount --move "$VD_MNT" "$ROOT_MNT/host" 2>/dev/null; then
     echo "mwboot: host moved to $ROOT_MNT/host"
 else
     echo "mwboot: host move failed (stays at $VD_MNT)"
+fi
+
+# host.mount 单元搬运：/run 可能已被搬进真实根（两态探测）
+UNIT_SRC=""
+STATE_DIR="${MW_STATE_DIR:-/run}"
+for cand in "$STATE_DIR"/mwboot-host.mount "$ROOT_MNT"/run/mwboot-host.mount; do
+    if [ -e "$cand" ]; then
+        UNIT_SRC="$cand"
+        break
+    fi
+done
+if [ -n "$UNIT_SRC" ]; then
+    mkdir -p "$ROOT_MNT"/run/systemd/system
+    cp "$UNIT_SRC" "$ROOT_MNT"/run/systemd/system/host.mount && \
+        echo "mwboot: host.mount unit installed for systemd"
+    rm -f "$UNIT_SRC"
 fi
 exit 0
